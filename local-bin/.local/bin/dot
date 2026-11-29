@@ -539,6 +539,8 @@ case "$cmd" in
     seed_args=()
     for a in "$@"; do [[ "$a" == "--dry-run" ]] && seed_args+=(--dry-run); done
     "$REPO/scripts/seed-agent-instructions.sh" "${seed_args[@]}" || true
+    # Clipboard: OSC 52 in foot + PI_CLIPBOARD_OSC52 for pi.
+    "$REPO/scripts/ensure-agent-clipboard.sh" "${seed_args[@]}" || true
     ;;
   nvim)
     sub="${1:-status}"

@@ -224,6 +224,18 @@ if [[ -x "$REPO/scripts/link-pi-agent-entries.sh" ]]; then
   fi
 fi
 
+# Herdr owns the agent integration it installs into each harness and overwrites
+# it when the integration version changes, so the entry linker leaves that file
+# alone. Install or refresh it only where Herdr is present: a machine without
+# Herdr has nothing to report to.
+if command -v herdr >/dev/null 2>&1; then
+  if [[ "$DRY_RUN" == "1" ]]; then
+    info "[dry-run] herdr integration install pi"
+  else
+    herdr integration install pi >/dev/null || warn "herdr integration install pi failed (agent state will fall back to screen detection)"
+  fi
+fi
+
 # Shared agent rules and the per-machine overlay: seeded only when empty, so a
 # machine that has never had an overlay gets one it can be told to fill in.
 if [[ -x "$REPO/scripts/seed-agent-instructions.sh" ]]; then
@@ -231,6 +243,16 @@ if [[ -x "$REPO/scripts/seed-agent-instructions.sh" ]]; then
     "$REPO/scripts/seed-agent-instructions.sh" --dry-run || warn "agent instructions seed would fail"
   else
     "$REPO/scripts/seed-agent-instructions.sh" || warn "agent instructions seed failed"
+  fi
+fi
+
+# Clipboard through OSC 52: foot has it off by default, and pi needs to be told
+# to emit it when its pane may belong to another machine.
+if [[ -x "$REPO/scripts/ensure-agent-clipboard.sh" ]]; then
+  if [[ "$DRY_RUN" == "1" ]]; then
+    "$REPO/scripts/ensure-agent-clipboard.sh" --dry-run || warn "clipboard guard would fail"
+  else
+    "$REPO/scripts/ensure-agent-clipboard.sh" || warn "clipboard guard failed"
   fi
 fi
 
