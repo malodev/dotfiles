@@ -93,6 +93,33 @@ else
 fi
 
 #--------------------------------------------------------------------------
+# 1b. kitty: the other terminal these machines run. Its `clipboard_control`
+#     gates OSC 52; `write-clipboard` in the list is what a multiplexer needs.
+#     kitty's own default already allows it, but a stricter config (or an
+#     Omarchy theme shipping one) would silently drop the copy.
+#--------------------------------------------------------------------------
+KITTY_INI="$CONFIG_DIR/kitty/kitty.conf"
+if command -v kitty >/dev/null 2>&1; then
+  control="$(grep -E '^[[:space:]]*clipboard_control[[:space:]]' "$KITTY_INI" 2>/dev/null | tail -1 | sed 's/.*clipboard_control[[:space:]]*//')"
+  if [[ -z "$control" ]]; then
+    info "kitty: no clipboard_control set, kitty's default already allows writing"
+  elif [[ "$control" == *write-clipboard* ]]; then
+    info "kitty: clipboard_control already allows writes"
+  else
+    missing=$((missing + 1))
+    [[ "$MODE" == "check" ]] && echo "kitty: clipboard_control lacks write-clipboard ([$control])"
+    say "kitty: add write-clipboard to clipboard_control in $KITTY_INI"
+    if [[ "$MODE" == "apply" ]]; then
+      sed -i "s|^[[:space:]]*clipboard_control[[:space:]].*|clipboard_control write-clipboard write-primary read-clipboard read-primary|" "$KITTY_INI"
+      info "kitty: clipboard_control rewritten"
+    fi
+  fi
+  if [[ "$MODE" == "apply" ]] && pgrep -x kitty >/dev/null 2>&1; then
+    pkill -USR1 -x kitty && info "kitty: config reloaded (SIGUSR1)"
+  fi
+fi
+
+#--------------------------------------------------------------------------
 # 2. pi: tell it to emit OSC 52 too, through the systemd user environment so
 #    the value is there even when hc starts pi without a shell.
 #--------------------------------------------------------------------------
