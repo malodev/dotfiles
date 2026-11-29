@@ -74,14 +74,20 @@ def log(msg):
     print(msg, flush=True)
 
 
-def lock():
+def lock(timeout=60.0):
+    """Wait for the state lock: a boot restore must not lose to the snapshot timer."""
     os.makedirs(STATE_DIR, exist_ok=True)
     fh = open(LOCK, "w")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return None
-    return fh
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(0.25)
 
 
 def boot_id():
@@ -718,6 +724,7 @@ def restore(dry_run=False, force=False):
 
 
 def boot():
+    log("boot: avvio")
     # Wait briefly for Hyprland IPC & desktop shell to settle.
     time.sleep(2.5)
     for _ in range(15):
@@ -750,6 +757,7 @@ def main():
 
     fh = lock()
     if fh is None:
+        log("un'altra istanza ha tenuto il lock per 60 s: niente da fare in questo giro")
         return 0
     try:
         if cmd == "boot":
