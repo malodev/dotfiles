@@ -2,7 +2,8 @@
   "packages": [
     "npm:pi-powerline-footer",
     "npm:pi-web-access",
-    "npm:@ifi/oh-pi-themes"
+    "npm:@ifi/oh-pi-themes",
+    "npm:pi-auto-update"
   ],
   "powerlineShortcuts": {
     "jumpPreviousUserMessage": "ctrl+shift+9",

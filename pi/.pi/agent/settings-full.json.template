@@ -10,7 +10,8 @@
     "npm:@ifi/oh-pi-themes",
     "npm:@ifi/pi-web-remote",
     "npm:pi-powerline-footer",
-    "npm:pi-claude-code-provider"
+    "npm:pi-claude-code-provider",
+    "npm:pi-auto-update"
   ],
   "powerlineShortcuts": {
     "jumpPreviousUserMessage": "ctrl+shift+9",
