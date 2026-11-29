@@ -28,11 +28,20 @@ fi
 #=============================================================================
 # PI CLIPBOARD FORWARDING (herdr)
 #=============================================================================
-# Inside herdr panes, pi has no SSH_* variables, so it cannot tell the session
-# is remote and would copy to this machine's clipboard (wl-copy) only.
-# PI_CLIPBOARD_OSC52=1 makes pi also emit OSC 52; herdr forwards that to the
-# connected client, which writes it to the local clipboard.
-[[ -n "${HERDR_ENV:-}" ]] && export PI_CLIPBOARD_OSC52=1
+# Inside a multiplexer pane, pi has no SSH_* variables, so it cannot tell the
+# session may belong to another machine and would copy to this machine's
+# clipboard (wl-copy) only. PI_CLIPBOARD_OSC52=1 makes pi also emit OSC 52, which
+# the multiplexer forwards to the client that is attached — the one the user
+# pastes from. The old TUI marked its panes with HERDR_ENV; herdr-core marks them
+# with HC_TERMINAL_ID / HC_TERMINAL_SOCKET, so both are checked. The same value
+# also comes from environment.d (scripts/ensure-agent-clipboard.sh) for the
+# launches that never read a shell rc; this line is what covers a pane whose
+# shell predates that file.
+if [[ -z "${PI_CLIPBOARD_OSC52:-}" ]]; then
+    if [[ -n "${HERDR_ENV:-}" || -n "${HC_TERMINAL_ID:-}" || -n "${HC_TERMINAL_SOCKET:-}" ]]; then
+        export PI_CLIPBOARD_OSC52=1
+    fi
+fi
 
 #=============================================================================
 # GRAPHICAL SESSION ENV FOR SSH-SPAWNED SHELLS
