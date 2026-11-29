@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""Save and restore Hyprland desktop applications per workspace across reboots.
+
+Mirrors the design of herdr-agent-sessions for desktop windows:
+  hypr-workspace-sessions boot       restore once per boot after Hyprland starts
+  hypr-workspace-sessions snapshot   record open windows & workspaces now
+  hypr-workspace-sessions shutdown   keep the snapshot; try to close remaining windows
+  hypr-workspace-sessions restore    relaunch saved windows into their workspaces
+  hypr-workspace-sessions status     show the saved snapshot
+
+Safety rules:
+  * An empty snapshot never overwrites a non-empty one (snapshot.last-good.json is kept).
+  * Periodic snapshots skip until this boot has been restored (so a pre-restore tick
+    never clobbers the pre-reboot snapshot).
+  * Shutdown does not write snapshots: app scopes may have already stopped.
+    If Chrome is still running, send SIGTERM instead of closing windows one by one.
+  * If Chrome exited uncleanly (crash/power loss), restore passes --restore-last-session.
+
+Opt-out:
+  systemctl --user disable --now hypr-workspace-sessions.service hypr-workspace-sessions-snapshot.timer
+"""
+import configparser
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+STATE_DIR = os.environ.get("HYPR_SESSION_STATE") or os.path.expanduser(
+    "~/.local/state/hypr-workspace-sessions"
+)
+SNAP = os.path.join(STATE_DIR, "snapshot.json")
+GOOD = os.path.join(STATE_DIR, "snapshot.last-good.json")
+MARK = os.path.join(STATE_DIR, "restore-boot")
+LOCK = os.path.join(STATE_DIR, "sessions.lock")
+
+CHROME_CLASSES = {"google-chrome", "chromium", "brave-browser"}
+CHROME_WEBAPP_PREFIXES = ("chrome-", "chromium-", "brave-")
+
+# Transient / Omarchy-managed / autostarted windows we should NOT snapshot/relaunch.
+IGNORED_CLASSES = {
+    "org.omarchy.terminal",
+    "1password",
+    "walker",
+    "wofi",
+    "rofi",
+    "polkit-gnome-authentication-agent-1",
+    "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-hyprland",
+    "hyprland-share-picker",
+    "pavucontrol",
+    "nm-connection-editor",
+    "blueberry.py",
+    "impala",
+    "bluetui",
+    "wiremix",
+}
+
+DESKTOP_DIRS = [
+    os.path.expanduser("~/.local/share/applications"),
+    "/usr/local/share/applications",
+    "/usr/share/applications",
+]
+
+FIELD_CODE_RE = re.compile(r"(?:^|\s)%[fFuUdDnNickvm](?=\s|$)")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def lock():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    fh = open(LOCK, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fh
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def restored_this_boot():
+    try:
+        with open(MARK) as f:
+            return f.read().strip() == boot_id()
+    except OSError:
+        return False
+
+
+def mark_boot():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(MARK, "w") as f:
+        f.write(boot_id())
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def load_snapshot():
+    for path in (SNAP, GOOD):
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            if d.get("apps"):
+                return d
+        except (OSError, json.JSONDecodeError):
+            continue
+    try:
+        with open(SNAP) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def hypr_env():
+    env = os.environ.copy()
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        hypr_dir = os.path.join(runtime, "hypr")
+        try:
+            entries = sorted(
+                (
+                    os.path.join(hypr_dir, e)
+                    for e in os.listdir(hypr_dir)
+                    if os.path.isdir(os.path.join(hypr_dir, e))
+                ),
+                key=os.path.getmtime,
+                reverse=True,
+            )
+            if entries:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = os.path.basename(entries[0])
+        except OSError:
+            pass
+    return env
+
+
+def hyprctl(args, timeout=5):
+    try:
+        r = subprocess.run(
+            ["hyprctl", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=hypr_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def get_clients():
+    out = hyprctl(["clients", "-j"])
+    if out is None:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return None
+
+
+def get_active_workspace():
+    out = hyprctl(["activeworkspace", "-j"])
+    if out is None:
+        return 1
+    try:
+        ws = json.loads(out)
+        wid = ws.get("id", 1)
+        return wid if isinstance(wid, int) and wid > 0 else 1
+    except json.JSONDecodeError:
+        return 1
+
+
+def lua_quote(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def dispatch_lua(expr):
+    """hyprctl exits 0 even when Hyprland rejects a Lua dispatch, so read the error."""
+    try:
+        r = subprocess.run(
+            ["hyprctl", "dispatch", expr],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=hypr_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and "error:" not in r.stdout + r.stderr
+
+
+def dispatch_cmd(*args):
+    """The pre-Lua form, still what an older Hyprland on another machine takes."""
+    try:
+        r = subprocess.run(
+            ["hyprctl", "dispatch", *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=hypr_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and "error:" not in r.stdout + r.stderr
+
+
+def dispatch_exec(cmd, workspace):
+    # hl.dsp.exec_cmd is a dispatcher (hl.exec_cmd is not: hyprctl rejects it, so
+    # only its side effect would land).
+    if dispatch_lua(
+        f'hl.dsp.exec_cmd({lua_quote(cmd)}, {{ workspace = "{workspace} silent" }})'
+    ):
+        return True
+    return dispatch_cmd("exec", f"[workspace {workspace} silent] {cmd}")
+
+
+def dispatch_move_window(address, workspace):
+    if dispatch_lua(
+        f'hl.dsp.window.move({{ workspace = "{workspace}", follow = false, '
+        f'window = "address:{address}" }})'
+    ):
+        return True
+    return dispatch_cmd("movetoworkspacesilent", f"{workspace},address:{address}")
+
+
+def dispatch_focus_workspace(workspace):
+    if dispatch_lua(f'hl.dsp.focus({{ workspace = "{workspace}" }})'):
+        return True
+    return dispatch_cmd("workspace", str(workspace))
+
+
+def clean_exec(raw_exec):
+    cleaned = FIELD_CODE_RE.sub("", raw_exec).strip()
+    return cleaned
+
+
+def build_desktop_index():
+    """Index .desktop entries by StartupWMClass, desktop stem, and exec basename."""
+    by_wmclass = {}
+    by_stem = {}
+    by_bin = {}
+
+    # Walk in reverse priority so earlier dirs (~/.local/share/applications) win,
+    # and entries without NoDisplay=true win over NoDisplay=true.
+    entries = []
+    for d_idx, d in enumerate(DESKTOP_DIRS):
+        if not os.path.isdir(d):
+            continue
+        for fname in sorted(os.listdir(d)):
+            if not fname.endswith(".desktop"):
+                continue
+            path = os.path.join(d, fname)
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cp.read(path, encoding="utf-8")
+            except (OSError, configparser.Error):
+                continue
+            if not cp.has_section("Desktop Entry"):
+                continue
+            sec = cp["Desktop Entry"]
+            if sec.get("Type") != "Application":
+                continue
+            if sec.get("Hidden", "").lower() == "true":
+                continue
+            raw_exec = sec.get("Exec", "").strip()
+            if not raw_exec:
+                continue
+            cmd = clean_exec(raw_exec)
+            if not cmd:
+                continue
+            no_display = sec.get("NoDisplay", "").lower() == "true"
+            wmclass = sec.get("StartupWMClass", "").strip().lower()
+            stem = fname[:-8].lower()
+            try:
+                argv0 = shlex.split(cmd)[0]
+                bin_name = os.path.basename(argv0).lower()
+            except ValueError:
+                bin_name = ""
+            # Lower priority tuple wins.
+            prio = (1 if no_display else 0, d_idx)
+            entries.append((prio, wmclass, stem, bin_name, cmd))
+
+    entries.sort(key=lambda x: x[0])
+    for _, wmclass, stem, bin_name, cmd in entries:
+        if wmclass and wmclass not in by_wmclass:
+            by_wmclass[wmclass] = cmd
+        if stem and stem not in by_stem:
+            by_stem[stem] = cmd
+        if bin_name and bin_name not in by_bin:
+            by_bin[bin_name] = cmd
+
+    return by_wmclass, by_stem, by_bin
+
+
+def proc_launch_cmd(pid):
+    """Best-effort fallback launch command from /proc/<pid>."""
+    if not pid or pid <= 0:
+        return None
+    # Check AppImage env var first (cmdline points to ephemeral /tmp/.mount_*).
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            for item in f.read().split(b"\x00"):
+                if item.startswith(b"APPIMAGE="):
+                    appimage = item[9:].decode("utf-8", errors="ignore").strip()
+                    if appimage and os.path.exists(appimage):
+                        return shlex.quote(appimage)
+    except OSError:
+        pass
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = [
+                a.decode("utf-8", errors="ignore")
+                for a in f.read().split(b"\x00")
+                if a
+            ]
+        if not argv:
+            return None
+        exe = argv[0]
+        if exe.startswith("/tmp/.mount_") or not os.path.exists(exe):
+            return None
+        return shlex.quote(exe)
+    except OSError:
+        return None
+
+
+def webapp_url_from_class(cls):
+    """Reconstruct https://host/path from Chromium's chrome-host_path-Default class."""
+    m = re.match(r"^(?:chrome|chromium|brave)-(.+)-([^-]+)$", cls)
+    if not m:
+        return None
+    body = m.group(1)
+    # omarchy-webapp-window-class encodes host + '_' + path.replace('/', '_')
+    parts = body.split("__", 1)
+    host = parts[0].strip("_")
+    if not host or "." not in host:
+        return None
+    if len(parts) == 2 and parts[1]:
+        path = "/" + parts[1].replace("_", "/")
+    else:
+        path = "/"
+    return f"https://{host}{path}"
+
+
+def resolve_app_command(cls, initial_cls, pid, desktop_index):
+    by_wmclass, by_stem, by_bin = desktop_index
+    cls_l = (cls or "").lower()
+    init_l = (initial_cls or "").lower()
+
+    if cls_l in CHROME_CLASSES or init_l in CHROME_CLASSES:
+        return "chrome", "omarchy-launch-browser"
+
+    for key in (cls_l, init_l):
+        if key and key in by_wmclass:
+            return "app", by_wmclass[key]
+    for key in (cls_l, init_l):
+        if key and key in by_stem:
+            return "app", by_stem[key]
+    for key in (cls_l, init_l):
+        if key and key in by_bin:
+            return "app", by_bin[key]
+
+    if cls_l.startswith(CHROME_WEBAPP_PREFIXES):
+        url = webapp_url_from_class(cls)
+        if url:
+            return "webapp", f"omarchy-launch-webapp {shlex.quote(url)}"
+
+    fallback = proc_launch_cmd(pid)
+    if fallback:
+        return "app", fallback
+    return None, None
+
+
+def chrome_config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "google-chrome")
+
+
+def chrome_needs_crash_restore():
+    """Return True if any Google Chrome profile recorded an unclean exit."""
+    base = chrome_config_dir()
+    if not os.path.isdir(base):
+        return False
+    for entry in os.listdir(base):
+        pref = os.path.join(base, entry, "Preferences")
+        if not os.path.isfile(pref):
+            continue
+        try:
+            with open(pref) as f:
+                data = json.load(f)
+            if (data.get("profile") or {}).get("exit_type") == "Crashed":
+                return True
+        except (OSError, json.JSONDecodeError):
+            continue
+    return False
+
+
+def snapshot_session_active():
+    """Do not capture a workspace while logind or UWSM is tearing it down."""
+    try:
+        shutdown_state = subprocess.run(
+            ["busctl", "get-property", "org.freedesktop.login1",
+             "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+             "PreparingForShutdown"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if shutdown_state.returncode != 0 or shutdown_state.stdout.strip() != "b false":
+            return False
+        return subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "graphical-session.target"],
+            timeout=2,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def snapshot(allow_empty=False, periodic=False):
+    clients = get_clients()
+    if clients is None:
+        return "Hyprland non raggiungibile: nessuno snapshot"
+
+    desktop_index = build_desktop_index()
+    active_ws = get_active_workspace()
+
+    chrome_windows = []
+    apps = []
+    seen_single = set()
+
+    # Sort deterministically by workspace id, then address.
+    ordered = sorted(
+        clients,
+        key=lambda c: ((c.get("workspace") or {}).get("id", 999), c.get("address", "")),
+    )
+
+    for c in ordered:
+        if not c.get("mapped", True):
+            continue
+        ws = c.get("workspace") or {}
+        ws_id = ws.get("id")
+        if not isinstance(ws_id, int) or ws_id <= 0:
+            continue
+
+        cls = c.get("class") or ""
+        init_cls = c.get("initialClass") or cls
+        cls_l = cls.lower()
+        init_l = init_cls.lower()
+        if cls_l in IGNORED_CLASSES or init_l in IGNORED_CLASSES:
+            continue
+
+        kind, cmd = resolve_app_command(cls, init_cls, c.get("pid"), desktop_index)
+        if not cmd:
+            continue
+
+        if kind == "chrome":
+            chrome_windows.append(
+                {
+                    "workspace": ws_id,
+                    "title": (c.get("title") or "")[:120],
+                }
+            )
+            continue
+
+        # Deduplicate single-instance apps on the same (class, workspace) or overall.
+        dedup_key = (cls_l or init_l, cmd)
+        if dedup_key in seen_single:
+            continue
+        seen_single.add(dedup_key)
+
+        apps.append(
+            {
+                "kind": kind,
+                "class": cls or init_cls,
+                "initialClass": init_cls,
+                "workspace": ws_id,
+                "cmd": cmd,
+                "title": (c.get("title") or "")[:120],
+            }
+        )
+
+    if chrome_windows:
+        apps.insert(
+            0,
+            {
+                "kind": "chrome",
+                "class": "google-chrome",
+                "initialClass": "google-chrome",
+                "workspace": chrome_windows[0]["workspace"],
+                "workspaces": [w["workspace"] for w in chrome_windows],
+                "titles": [w["title"] for w in chrome_windows],
+                "cmd": "omarchy-launch-browser",
+            },
+        )
+
+    data = {
+        "saved_ms": int(time.time() * 1000),
+        "active_workspace": active_ws,
+        "apps": apps,
+    }
+
+    if periodic and not snapshot_session_active():
+        return "snapshot saltato: sessione grafica non attiva o spegnimento in corso"
+
+    if not apps and not allow_empty:
+        old = load_snapshot() or {}
+        kept = len(old.get("apps") or [])
+        if kept:
+            return f"nessuna finestra attiva: snapshot conservato ({kept} app)"
+        write_json(SNAP, data)
+        return "snapshot: 0 app"
+
+    write_json(SNAP, data)
+    if apps:
+        write_json(GOOD, data)
+    return f"snapshot: {len(apps)} app (ws attivo {active_ws})"
+
+
+def find_chrome_main_pids(clients):
+    """Find main Chrome/Chromium browser PIDs owning mapped windows."""
+    pids = set()
+    for c in clients:
+        cls_l = (c.get("class") or "").lower()
+        if cls_l in CHROME_CLASSES or cls_l.startswith(CHROME_WEBAPP_PREFIXES):
+            pid = c.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                pids.add(pid)
+    return pids
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def shutdown():
+    """Keep the last in-session snapshot; close any windows still present."""
+    log("shutdown: conservato l'ultimo snapshot della sessione attiva")
+
+    clients = get_clients()
+    if not clients:
+        return
+
+    chrome_pids = find_chrome_main_pids(clients)
+    other_addrs = []
+    other_pids = set()
+    for c in clients:
+        pid = c.get("pid")
+        addr = c.get("address")
+        if pid in chrome_pids:
+            continue
+        if addr:
+            other_addrs.append(addr)
+        if isinstance(pid, int) and pid > 0:
+            other_pids.add(pid)
+
+    # 1. Give any remaining Chrome processes a chance to save their session.
+    for pid in chrome_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    # 2. Send clean Wayland close to all other windows.
+    if other_addrs:
+        batch = " ; ".join(
+            f'dispatch hl.dsp.window.close({{ window = "address:{a}" }})'
+            for a in other_addrs
+        )
+        hyprctl(["--batch", batch])
+
+    # 3. Wait up to 8s for Chrome (and other apps) to finish flushing state.
+    watch = chrome_pids | other_pids
+    deadline = time.monotonic() + 8.0
+    while watch and time.monotonic() < deadline:
+        watch = {p for p in watch if pid_alive(p)}
+        if not watch:
+            break
+        time.sleep(0.2)
+
+    if watch:
+        log(f"shutdown: {len(watch)} processi ancora in chiusura dopo 8s")
+    else:
+        log("shutdown: tutte le finestre chiuse pulitamente")
+
+
+def chrome_profile():
+    """Always the Default profile: the picker at boot was the complaint."""
+    return "Default"
+
+
+def launch_entry(entry):
+    ws = entry["workspace"]
+    if entry.get("kind") == "chrome":
+        args = [f"--profile-directory={chrome_profile()}"]
+        if chrome_needs_crash_restore():
+            args.append("--restore-last-session")
+        return dispatch_exec("omarchy-launch-browser " + " ".join(args), ws)
+    cmd = entry["cmd"]
+    # Run via uwsm-app when launching standalone binaries so they live in app.slice.
+    if not cmd.startswith(("omarchy-", "uwsm-app")):
+        cmd = f"uwsm-app -- {cmd}"
+    return dispatch_exec(cmd, ws)
+
+
+def restore(dry_run=False, force=False):
+    if not force and not dry_run and restored_this_boot():
+        return "già ripristinato in questo boot"
+
+    snap = load_snapshot()
+    if not snap or not snap.get("apps"):
+        if not dry_run:
+            mark_boot()
+        return "nessuno snapshot: niente da ripristinare"
+
+    clients = get_clients()
+    if clients is None:
+        return "Hyprland non ancora pronto"
+
+    existing_addrs = {c.get("address") for c in clients if c.get("address")}
+    running_classes = {
+        (c.get("class") or "").lower() for c in clients if c.get("mapped", True)
+    } | {
+        (c.get("initialClass") or "").lower() for c in clients if c.get("mapped", True)
+    }
+
+    to_launch = []
+    for app in snap["apps"]:
+        cls_l = (app.get("class") or "").lower()
+        init_l = (app.get("initialClass") or "").lower()
+        if cls_l in running_classes or (init_l and init_l in running_classes):
+            continue
+        to_launch.append(app)
+
+    if dry_run:
+        lines = [f"dry-run: ripristinerebbe {len(to_launch)} app (ws attivo {snap.get('active_workspace', 1)}):"]
+        for a in to_launch:
+            ws_info = a.get("workspaces") or [a["workspace"]]
+            lines.append(f"  ws={ws_info} class={a['class']} cmd={a['cmd']}")
+        return "\n".join(lines)
+
+    # Launch Chrome first so webapps reuse the browser process cleanly, then others.
+    launched = []
+    pending_moves = []  # list of (class_lower, target_ws)
+    for app in to_launch:
+        if launch_entry(app):
+            launched.append(app["class"])
+            cls_l = (app.get("class") or "").lower()
+            if app.get("kind") == "chrome":
+                for ws in app.get("workspaces") or [app["workspace"]]:
+                    pending_moves.append((cls_l, ws))
+            else:
+                pending_moves.append((cls_l, app["workspace"]))
+            # Small stagger so Hyprland / Chrome / Electron register cleanly.
+            time.sleep(0.4 if app.get("kind") != "chrome" else 1.2)
+
+    mark_boot()
+
+    # Poll for newly mapped windows and ensure each lands on its saved workspace.
+    if pending_moves:
+        seen = set(existing_addrs)
+        deadline = time.monotonic() + 60.0
+        while pending_moves and time.monotonic() < deadline:
+            time.sleep(0.5)
+            cur = get_clients() or []
+            for c in cur:
+                addr = c.get("address")
+                if not addr or addr in seen or not c.get("mapped", True):
+                    continue
+                cls_l = (c.get("class") or "").lower()
+                init_l = (c.get("initialClass") or "").lower()
+                for i, (want_cls, want_ws) in enumerate(pending_moves):
+                    if cls_l == want_cls or (init_l and init_l == want_cls):
+                        seen.add(addr)
+                        pending_moves.pop(i)
+                        cur_ws = (c.get("workspace") or {}).get("id")
+                        if cur_ws != want_ws:
+                            dispatch_move_window(addr, want_ws)
+                        break
+
+        # One last pass: a window that arrived late, or a move that did not take,
+        # still ends up in its saved workspace.
+        for c in get_clients() or []:
+            if not c.get("mapped", True):
+                continue
+            cls_l = (c.get("class") or "").lower()
+            addr = c.get("address")
+            for want_cls, want_ws in pending_moves:
+                if cls_l == want_cls and addr:
+                    if (c.get("workspace") or {}).get("id") != want_ws:
+                        dispatch_move_window(addr, want_ws)
+
+    active_ws = snap.get("active_workspace")
+    if isinstance(active_ws, int) and active_ws > 0:
+        dispatch_focus_workspace(active_ws)
+
+    return f"ripristinate {len(launched)} app: {', '.join(launched) or 'nessuna nuova'}"
+
+
+def boot():
+    # Wait briefly for Hyprland IPC & desktop shell to settle.
+    time.sleep(2.5)
+    for _ in range(15):
+        if get_clients() is not None:
+            break
+        time.sleep(1.0)
+    log(restore(dry_run=False, force=False))
+
+
+def status():
+    snap = load_snapshot()
+    if not snap:
+        print("Nessuno snapshot salvato.")
+        return
+    saved = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(snap.get("saved_ms", 0) / 1000))
+    print(f"Snapshot: {saved} | boot ripristinato: {restored_this_boot()} | ws attivo: {snap.get('active_workspace', 1)}")
+    for a in snap.get("apps") or []:
+        ws_info = a.get("workspaces") or [a["workspace"]]
+        print(f"  ws={ws_info}  {a['class']}  ->  {a['cmd']}")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        status()
+        return 0
+    if cmd == "restore" and "--dry-run" in sys.argv[2:]:
+        print(restore(dry_run=True, force=True))
+        return 0
+
+    fh = lock()
+    if fh is None:
+        return 0
+    try:
+        if cmd == "boot":
+            boot()
+        elif cmd == "snapshot":
+            if restored_this_boot():
+                log(snapshot(periodic=True))
+            else:
+                log("snapshot saltato: ripristino boot non ancora completato")
+        elif cmd == "snapshot-now":
+            log(snapshot())
+        elif cmd == "shutdown":
+            shutdown()
+        elif cmd == "restore":
+            log(restore(dry_run=False, force="--force" in sys.argv[2:]))
+        else:
+            print(f"Uso: {sys.argv[0]} [boot|snapshot|snapshot-now|shutdown|restore [--dry-run|--force]|status]", file=sys.stderr)
+            return 2
+    finally:
+        fh.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
