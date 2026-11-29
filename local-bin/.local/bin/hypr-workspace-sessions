@@ -105,6 +105,21 @@ def session_key():
     fallback for a context that has no login session at all (a plain ssh run).
     """
     session = os.environ.get("XDG_SESSION_ID", "").strip()
+    # The caller's session is the wrong one when this runs by hand over ssh, so
+    # take the user manager's value: that is the login the desktop runs in.
+    try:
+        out = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout
+        for line in out.splitlines():
+            if line.startswith("XDG_SESSION_ID="):
+                session = line.split("=", 1)[1].strip() or session
+                break
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     return f"session:{session}" if session else f"boot:{boot_id()}"
 
 
