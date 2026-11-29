@@ -42,8 +42,23 @@ fi
 # Inside herdr panes, pi has no SSH_* variables, so it cannot tell the session
 # is remote and would copy to this machine's clipboard (wl-copy) only.
 # PI_CLIPBOARD_OSC52=1 makes pi also emit OSC 52; herdr forwards that to the
-# connected client, which writes it to the local clipboard.
-[[ -n "${HERDR_ENV:-}" ]] && export PI_CLIPBOARD_OSC52=1
+# client that is attached, which writes it to its own clipboard — the one the
+# user pastes from when that client is not on this machine.
+# The old TUI marked its panes with HERDR_ENV; herdr-core never sets it and marks
+# them with HC_TERMINAL_ID / HC_TERMINAL_SOCKET instead.
+# Exported again before each command (see the preexec hooks below), so a pane whose
+# shell predates this setting still gets it before the next program it runs.
+_dotfiles_herdr_clipboard() {
+    if [[ -z "${PI_CLIPBOARD_OSC52:-}" ]]; then
+        if [[ -n "${HERDR_ENV:-}" || -n "${HC_TERMINAL_ID:-}" ]]; then
+            export PI_CLIPBOARD_OSC52=1
+        fi
+    fi
+    return 0
+}
+_dotfiles_herdr_clipboard
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec _dotfiles_herdr_clipboard
 
 #=============================================================================
 # GRAPHICAL SESSION ENV FOR SSH-SPAWNED SHELLS
@@ -69,11 +84,10 @@ _dotfiles_graphics_env() {
     return 0
 }
 _dotfiles_graphics_env
-# A herdr pane restored at boot starts its shell before the graphical session:
-# the Wayland socket does not exist yet, so the check above finds nothing and the
-# pane keeps an empty WAYLAND_DISPLAY for the rest of its life. Every agent
-# launched in it then copies through xclip (which no Wayland app can read) or
-# fails with "Clipboard unavailable". So check again before each command.
+# A pane whose shell started before the compositor (herdr restores its terminals
+# at boot) finds no socket and keeps an empty WAYLAND_DISPLAY for the rest of its
+# life, so every agent launched in it fails to copy. Re-check before each command,
+# so the next program started in such a pane still gets the environment.
 autoload -Uz add-zsh-hook
 add-zsh-hook preexec _dotfiles_graphics_env
 
