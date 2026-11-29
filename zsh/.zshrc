@@ -54,17 +54,28 @@ fi
 #   "Failed to connect to a Wayland server ... falling back to wayland-0"
 # which breaks pi's Ctrl+V image paste (wl-paste) and wl-copy. Hyprland exposes
 # the socket as wayland-1, not wayland-0, so point at whatever socket exists.
-if [[ -z "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
-    for _dotfiles_wl_socket in "$XDG_RUNTIME_DIR"/wayland-[0-9]*(N); do
-        [[ -S "$_dotfiles_wl_socket" ]] || continue
-        export WAYLAND_DISPLAY="${_dotfiles_wl_socket##*/}"
-        break
-    done
-    unset _dotfiles_wl_socket
-fi
-if [[ -z "${DISPLAY:-}" && -S /tmp/.X11-unix/X0 ]]; then
-    export DISPLAY=:0
-fi
+_dotfiles_graphics_env() {
+    if [[ -z "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        local _dotfiles_wl_socket
+        for _dotfiles_wl_socket in "$XDG_RUNTIME_DIR"/wayland-[0-9]*(N); do
+            [[ -S "$_dotfiles_wl_socket" ]] || continue
+            export WAYLAND_DISPLAY="${_dotfiles_wl_socket##*/}"
+            break
+        done
+    fi
+    if [[ -z "${DISPLAY:-}" && -S /tmp/.X11-unix/X0 ]]; then
+        export DISPLAY=:0
+    fi
+    return 0
+}
+_dotfiles_graphics_env
+# A herdr pane restored at boot starts its shell before the graphical session:
+# the Wayland socket does not exist yet, so the check above finds nothing and the
+# pane keeps an empty WAYLAND_DISPLAY for the rest of its life. Every agent
+# launched in it then copies through xclip (which no Wayland app can read) or
+# fails with "Clipboard unavailable". So check again before each command.
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec _dotfiles_graphics_env
 
 #=============================================================================
 # HISTORY SETTINGS
