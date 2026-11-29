@@ -37,6 +37,22 @@ o.window(
   { tile = true, fullscreen = false }
 )
 
+-- Every window Omarchy tags "floating-window" (dialogs, portals, the update and
+-- install terminals, btop, Papers) gets one fixed 875x600 size in
+-- default/hypr/apps/system.lua. That is a room-for-a-terminal guess made for a
+-- 1080p screen: cramped on a large display, off the bottom on a small or scaled
+-- one. Size it from the monitor instead: 45% by 50%, with the stock 875x600 as
+-- a floor so a TUI still fits and a 90% ceiling so it cannot leave the screen.
+-- The floor only wins where the screen can pay for it, which is the min()
+-- around max(). This has to stay above the 1Password rule below: the later
+-- matching rule wins, and 1Password keeps its own 50% x 70%.
+o.window({ tag = "floating-window" }, {
+  size = {
+    "min(max(monitor_w * 0.45, 875), monitor_w * 0.90)",
+    "min(max(monitor_h * 0.50, 600), monitor_h * 0.90)",
+  },
+})
+
 -- 1Password 8 is Electron, and its utility windows (Settings, the unlock and
 -- passkey prompts) are created with resizable = false: they declare a fixed
 -- size and ignore compositor geometry, so neither a size rule nor a manual
