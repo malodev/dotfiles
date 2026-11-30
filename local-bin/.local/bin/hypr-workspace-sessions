@@ -120,7 +120,9 @@ def session_key():
                 break
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return f"session:{session}" if session else f"boot:{boot_id()}"
+    # Session ids are handed out per boot, so 2 is both yesterday's and today's
+    # first login: the boot goes in the key with them.
+    return f"boot:{boot_id()}/session:{session}" if session else f"boot:{boot_id()}"
 
 
 def restored_this_session():
@@ -544,8 +546,21 @@ def snapshot(allow_empty=False, periodic=False):
     data = {
         "saved_ms": int(time.time() * 1000),
         "active_workspace": active_ws,
+        "session": session_key(),
         "apps": apps,
     }
+
+    if periodic:
+        stored = load_snapshot() or {}
+        if (
+            len(apps) < len(stored.get("apps") or [])
+            and stored.get("session")
+            and stored["session"] != session_key()
+        ):
+            return (
+                f"snapshot più piccolo di quello della sessione precedente "
+                f"({len(apps)} < {len(stored['apps'])}): conservato quello"
+            )
 
     if periodic and not snapshot_session_active():
         return "snapshot saltato: sessione grafica non attiva o spegnimento in corso"
