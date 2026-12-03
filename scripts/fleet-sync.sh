@@ -19,9 +19,9 @@
 #   - it is read-only unless `--apply` is given. The default is a dry run, so an
 #     agent can always show the plan first.
 #
-# After a fast-forward it re-links the agent entries and seeds the instruction
-# files, so a machine that just received a new skill or AGENTS.md actually has
-# it in place.
+# After a fast-forward it re-links the agent entries — pruning links whose repo
+# entry the incoming commits removed — and seeds the instruction files, so a
+# machine that just received a new skill or AGENTS.md actually has it in place.
 #
 # Usage:
 #   scripts/fleet-sync.sh                     # dry run over the fleet file
@@ -85,7 +85,7 @@ if [[ "$branch" != "main" || "$dirty" -gt 0 || "$ahead" -gt 0 ]]; then
 fi
 if git merge --ff-only --quiet origin/main 2>&1; then
   echo "MERGED=1"
-  [[ -x scripts/link-pi-agent-entries.sh ]] && scripts/link-pi-agent-entries.sh >/dev/null 2>&1
+  [[ -x scripts/link-pi-agent-entries.sh ]] && scripts/link-pi-agent-entries.sh --prune >/dev/null 2>&1
   [[ -x scripts/seed-agent-instructions.sh ]] && scripts/seed-agent-instructions.sh >/dev/null 2>&1
   echo "RELINKED=1"
   echo "MERGED_TIP=$(git log -1 --format='%h %ad %s' --date=short)"
