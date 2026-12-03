@@ -243,10 +243,10 @@ fi
 # 2b. Test init-pi-settings.sh (essential by default vs --full) in isolated HOME
 if HOME="$SANDBOX_HOME" "$REPO/scripts/init-pi-settings.sh" >/dev/null 2>&1; then
   if [[ -f "$SANDBOX_HOME/.pi/agent/settings.json" && -f "$SANDBOX_HOME/.pi/agent/models.json" ]]; then
-    if command -v jq >/dev/null 2>&1 && jq -e '.packages | length == 3' "$SANDBOX_HOME/.pi/agent/settings.json" >/dev/null 2>&1; then
-      pass "init-pi-settings.sh seeds essential ~/.pi/agent/settings.json (3 packages) & models.json"
+    if command -v jq >/dev/null 2>&1 && jq -e '.packages | length == 4' "$SANDBOX_HOME/.pi/agent/settings.json" >/dev/null 2>&1; then
+      pass "init-pi-settings.sh seeds essential ~/.pi/agent/settings.json (4 packages) & models.json"
     else
-      fail "init-pi-settings.sh did not seed essential 3-package settings.json"
+      fail "init-pi-settings.sh did not seed essential 4-package settings.json"
     fi
   else
     fail "init-pi-settings.sh did not create expected JSON files"
@@ -436,7 +436,7 @@ if [[ "$DOCKER_READY" == "1" ]]; then
     ./bootstrap.sh --dry-run >/dev/null
     ./scripts/init-pi-settings.sh >/dev/null
     ./scripts/link-pi-agent-entries.sh >/dev/null
-    ./scripts/doctor.sh --json | grep -q "\"os\": \"linux\""
+    ./scripts/doctor.sh --json > "$HOME/doctor.json" && grep -q "\"os\": \"linux\"" "$HOME/doctor.json"
     ./scripts/validate-manifest.sh >/dev/null
   '; then
     pass "Local Docker (ubuntu:24.04): bootstrap --dry-run, doctor --json, skill linker, & manifest validation pass"
