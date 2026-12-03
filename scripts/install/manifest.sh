@@ -31,7 +31,7 @@ declare -A GROUP_DESC=(
     ["linux"]="Linux window manager (i3)"
     ["hyprland"]="Hyprland desktop configuration (Hyprland, Waybar, Variety wallpaper integration)"
     ["dev"]="Development tools (Git, Lazygit, Lazydocker, Delta, Bat, LLM)"
-    ["pi-agent"]="Pi coding agent extension (three-agent-team)"
+    ["pi-agent"]="Pi coding agent (settings, skills, extensions)"
     ["system-info"]="System information tools (Fastfetch)"
 )
 

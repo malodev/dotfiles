@@ -74,15 +74,12 @@ LOCAL_ONLY_ENTRIES=(
 # agnostic and goes to the shared ~/.agents/skills.
 #--------------------------------------------------------------------------
 PI_ONLY_SKILLS=(
-    "init-three-agent-team"
     "pi-skill-creator"
-    "team-amend-contracts"
-    "team-from-plan"
 )
 
 #--------------------------------------------------------------------------
 # Optional Pi extensions skipped during minimal bootstrap unless --full is
-# passed. Essential extensions (like auto-router) are linked by default.
+# passed. Everything else in the repo is linked by default.
 #--------------------------------------------------------------------------
 OPTIONAL_EXTENSIONS=(
     "extensions/foreman"
@@ -90,7 +87,6 @@ OPTIONAL_EXTENSIONS=(
     "extensions/herdr-subagent-state.ts"
     "extensions/omarchy-system-theme.ts"
     "extensions/task-forge"
-    "extensions/three-agent-team"
 )
 
 DRY_RUN=0

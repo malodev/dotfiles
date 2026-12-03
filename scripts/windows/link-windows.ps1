@@ -171,7 +171,6 @@ if ($env:APPDATA) {
 Set-FileLinkOrCopy -Source (Join-Path $RepoRoot "starship\.config\starship.toml") -Target (Join-Path $HOME ".config\starship.toml")
 Set-FileLinkOrCopy -Source (Join-Path $RepoRoot "pi\.pi\agent\AGENTS.md") -Target (Join-Path $HOME ".pi\agent\AGENTS.md")
 Set-FileLinkOrCopy -Source (Join-Path $RepoRoot "pi\.pi\agent\pi-sub-bar-settings.json") -Target (Join-Path $HOME ".pi\agent\pi-sub-bar-settings.json")
-Set-FileLinkOrCopy -Source (Join-Path $RepoRoot "pi\.config\pi-three-agent-team\config.json") -Target (Join-Path $HOME ".config\pi-three-agent-team\config.json")
 Set-FileLinkOrCopy -Source (Join-Path $RepoRoot "pi\.config\pi-inference\client.json") -Target (Join-Path $HOME ".config\pi-inference\client.json")
 Set-FileLinkOrCopy -Source (Join-Path $RepoRoot "pi\.config\pi\web-search.json") -Target (Join-Path $HOME ".config\pi\web-search.json")
 

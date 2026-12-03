@@ -194,9 +194,8 @@ else
   run ln -sfn "$REPO/bash/.bashrc.d/parrot-prompt.sh" "$HOME/.bashrc.d/parrot-prompt.sh"
 fi
 
-# Link pi-three-agent-team, pi-inference (for llm.malo.tn.it / ds4.malo.tn.it models), and pi web-search configs
-run mkdir -p "$HOME/.config/pi-three-agent-team" "$HOME/.config/pi-inference" "$HOME/.config/pi" "$HOME/.pi/agent" "$HOME/.local/lib"
-run ln -sfn "$REPO/pi/.config/pi-three-agent-team/config.json" "$HOME/.config/pi-three-agent-team/config.json"
+# Link pi-inference (for llm.malo.tn.it / ds4.malo.tn.it models) and pi web-search configs
+run mkdir -p "$HOME/.config/pi-inference" "$HOME/.config/pi" "$HOME/.pi/agent" "$HOME/.local/lib"
 run ln -sfn "$REPO/pi/.config/pi-inference/client.json" "$HOME/.config/pi-inference/client.json"
 run ln -sfn "$REPO/pi/.config/pi/web-search.json" "$HOME/.config/pi/web-search.json"
 run ln -sfn "$REPO/pi/.pi/agent/AGENTS.md" "$HOME/.pi/agent/AGENTS.md"

@@ -262,20 +262,20 @@ if HOME="$SANDBOX_HOME" "$REPO/scripts/link-pi-agent-entries.sh" >/dev/null 2>&1
   else
     fail "dotfiles-maintainer skill was not linked into ~/.agents/skills and ~/.claude/skills"
   fi
-  if [[ -L "$SANDBOX_HOME/.pi/agent/extensions/auto-router" && ! -e "$SANDBOX_HOME/.pi/agent/extensions/three-agent-team" ]]; then
-    pass "link-pi-agent-entries.sh links essential extensions (auto-router) and omits optional extensions by default"
+  if [[ ! -e "$SANDBOX_HOME/.pi/agent/extensions/foreman" && ! -e "$SANDBOX_HOME/.pi/agent/extensions/herdr-agent-state.ts" ]]; then
+    pass "link-pi-agent-entries.sh omits optional extensions by default"
   else
-    fail "essential vs optional extension filtering failed"
+    fail "optional extension filtering failed"
   fi
   if HOME="$SANDBOX_HOME" "$REPO/scripts/link-pi-agent-entries.sh" --full >/dev/null 2>&1 \
-    && [[ -L "$SANDBOX_HOME/.pi/agent/extensions/three-agent-team" ]] \
+    && [[ -L "$SANDBOX_HOME/.pi/agent/extensions/foreman" ]] \
     && HOME="$SANDBOX_HOME" "$REPO/scripts/link-pi-agent-entries.sh" >/dev/null 2>&1 \
-    && [[ ! -e "$SANDBOX_HOME/.pi/agent/extensions/three-agent-team" ]]; then
+    && [[ ! -e "$SANDBOX_HOME/.pi/agent/extensions/foreman" ]]; then
     pass "link-pi-agent-entries.sh --full links optional extensions and default mode cleanly unlinks them"
   else
     fail "link-pi-agent-entries.sh --full toggle check failed"
   fi
-  if [[ -L "$SANDBOX_HOME/.pi/agent/skills/init-three-agent-team" && ! -e "$SANDBOX_HOME/.agents/skills/init-three-agent-team" ]]; then
+  if [[ -L "$SANDBOX_HOME/.pi/agent/skills/pi-skill-creator" && ! -e "$SANDBOX_HOME/.agents/skills/pi-skill-creator" ]]; then
     pass "link-pi-agent-entries.sh keeps PI_ONLY_SKILLS isolated to ~/.pi/agent/skills"
   else
     fail "PI_ONLY_SKILLS isolation check failed"
