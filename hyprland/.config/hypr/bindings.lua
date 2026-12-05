@@ -54,9 +54,9 @@ o.bind("SUPER + ALT + O", "Extract text (OCR) from screenshot", "omarchy-capture
 hl.unbind("SUPER + PRINT")
 o.bind("SUPER + ALT + P", "Color picker", "pkill hyprpicker || hyprpicker -a")
 
--- Quattro leaves SUPER+SHIFT+T free; use it for the Voxtype toggle and keep
--- upstream's SUPER+CTRL+T Activity binding untouched.
-o.bind("SUPER + SHIFT + T", "Toggle Voxtype mode", "voxtype-mode-toggle")
+-- Quattro leaves SUPER+SHIFT+T free. The Voxtype mode toggle used to live here,
+-- but which dictation backend a machine runs is a machine decision (Hex on some,
+-- voxtype on others), so the binding belongs in hypr/hyprland_local.lua.
 
 -- Scrolling/dwindle navigation. SUPER+L toggles the active workspace's
 -- layout, so shared keys must behave on both layout types. The native

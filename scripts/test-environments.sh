@@ -267,6 +267,20 @@ if HOME="$SANDBOX_HOME" "$REPO/scripts/link-pi-agent-entries.sh" >/dev/null 2>&1
   else
     fail "optional extension filtering failed"
   fi
+  if [[ -L "$SANDBOX_HOME/.pi/agent/extensions/herdr-subagent-state.ts" ]]; then
+    pass "link-pi-agent-entries.sh links the herdr subagent companion by default"
+  else
+    fail "herdr-subagent-state.ts was not linked by default"
+  fi
+  # Herdr installs its own integration file. A default run used to unlink it
+  # (it was an optional extension), which silently stopped agent state reports.
+  printf '// installed by herdr\n' > "$SANDBOX_HOME/.pi/agent/extensions/herdr-agent-state.ts"
+  if HOME="$SANDBOX_HOME" "$REPO/scripts/link-pi-agent-entries.sh" >/dev/null 2>&1 \
+    && [[ -f "$SANDBOX_HOME/.pi/agent/extensions/herdr-agent-state.ts" && ! -L "$SANDBOX_HOME/.pi/agent/extensions/herdr-agent-state.ts" ]]; then
+    pass "link-pi-agent-entries.sh leaves the Herdr-installed integration file alone"
+  else
+    fail "the Herdr-installed integration file was removed or replaced"
+  fi
   if HOME="$SANDBOX_HOME" "$REPO/scripts/link-pi-agent-entries.sh" --full >/dev/null 2>&1 \
     && [[ -L "$SANDBOX_HOME/.pi/agent/extensions/foreman" ]] \
     && HOME="$SANDBOX_HOME" "$REPO/scripts/link-pi-agent-entries.sh" >/dev/null 2>&1 \

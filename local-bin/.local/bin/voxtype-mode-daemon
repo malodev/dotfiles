@@ -3,20 +3,36 @@ set -euo pipefail
 
 mode_file="${XDG_STATE_HOME:-$HOME/.local/state}/voxtype/mode"
 mode=$(cat "$mode_file" 2>/dev/null || printf 'transcribe')
+arch=$(uname -m)
 
 case "$mode" in
   translate)
-    exec /usr/lib/voxtype/voxtype-vulkan \
-      --engine whisper \
-      --model medium \
-      --language it \
-      --translate \
-      --gpu-device 1 \
-      daemon
+    if [[ "$arch" == "aarch64" ]]; then
+      exec /usr/lib/voxtype/voxtype-cpu \
+        --engine whisper \
+        --model small \
+        --language it \
+        --translate \
+        daemon
+    else
+      exec /usr/lib/voxtype/voxtype-vulkan \
+        --engine whisper \
+        --model medium \
+        --language it \
+        --translate \
+        --gpu-device 1 \
+        daemon
+    fi
     ;;
   *)
-    exec /usr/lib/voxtype/voxtype-onnx-avx512 \
-      --engine parakeet \
-      daemon
+    if [[ "$arch" == "aarch64" ]]; then
+      exec /usr/lib/voxtype/voxtype-onnx \
+        --engine parakeet \
+        daemon
+    else
+      exec /usr/lib/voxtype/voxtype-onnx-avx512 \
+        --engine parakeet \
+        daemon
+    fi
     ;;
 esac

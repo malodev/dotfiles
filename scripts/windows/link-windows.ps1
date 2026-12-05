@@ -31,6 +31,7 @@ $LocalOnlyEntries = @(
     "skills/diagnose-crash",
     "skills/omarchy",
     "skills/omarchy-app",
+    "extensions/herdr-agent-state.ts",
     "extensions/mlxmon.ts",
     "extensions/vllm-mlx.ts"
 )
@@ -42,10 +43,11 @@ $PiOnlySkills = @(
     "team-from-plan"
 )
 
+# herdr-agent-state.ts is not here: Herdr installs and owns it
+# (`herdr integration install pi`), so it is a local-only entry. The subagent
+# companion is ours and is essential to accurate agent activity.
 $OptionalExtensions = @(
     "foreman",
-    "herdr-agent-state.ts",
-    "herdr-subagent-state.ts",
     "omarchy-system-theme.ts",
     "task-forge",
     "three-agent-team"

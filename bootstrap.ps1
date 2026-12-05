@@ -249,6 +249,17 @@ if (Test-Path $LinkScript) {
     Invoke-DotfileScript $LinkScript $LinkArgs.Trim()
 }
 
+# 5b. Herdr owns the pi integration it installs and overwrites it on version
+#     changes, so the linker leaves the file alone. Refresh it where present.
+if (Get-Command herdr -ErrorAction SilentlyContinue) {
+    if ($DryRun) {
+        Write-Host "  [dry-run] herdr integration install pi" -ForegroundColor Magenta
+    } else {
+        & herdr integration install pi | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Warn "herdr integration install pi failed (agent state will fall back to screen detection)" }
+    }
+}
+
 # 6. Optional: make this machine reachable over SSH (Administrator rights once).
 #    Off by default: opening a remote shell is a decision, not a side effect.
 if ($EnableSsh) {

@@ -1,11 +1,51 @@
 #!/bin/bash
-set -euo pipefail
+# voxtype-mode-status -- testo e tooltip dell'icona Voxtype nella barra Omarchy.
+#
+# Widget "command" definito in ~/.config/omarchy/shell.json:
+#   { "exec": "$HOME/.local/bin/voxtype-mode-status", "id": "voxtype-mode",
+#     "interval": 2, "onClick": ".../voxtype-dictation-toggle",
+#     "onRightClick": ".../voxtype-mode-toggle", "type": "command" }
+#
+# Mostra tre stati, letti dal file che voxtype scrive già:
+#   idle         → microfono + lingua        (IT/EN oppure 🌐 per la traduzione)
+#   recording    → pallino rosso + REC
+#   transcribing → puntini di attesa
+#
+# VXT_STATE permette di puntare a un altro file (per provarlo a mano).
+set -uo pipefail
 
 mode_file="${XDG_STATE_HOME:-$HOME/.local/state}/voxtype/mode"
+state_file="${VXT_STATE:-/run/user/$(id -u)/voxtype/state}"
 mode=$(cat "$mode_file" 2>/dev/null || printf 'transcribe')
+state=$(cat "$state_file" 2>/dev/null | tr -d '[:space:]')
+arch=$(uname -m)
+
+if [[ "$arch" == "aarch64" ]]; then
+  engine="Parakeet INT8 · Apple Silicon"
+  alt_engine="Whisper small · Apple Silicon"
+else
+  engine="Parakeet INT8 · CPU"
+  alt_engine="Whisper medium · GTX 1060"
+fi
 
 if [[ "$mode" == "translate" ]]; then
-  printf '%s\n' '{"text":" 🌐","tooltip":"Voxtype: Italian → English\nWhisper medium · GTX 1060\nClick to transcribe","class":"translate","alt":"translate"}'
+  idle_text=" 🌐"
+  idle_tip="Voxtype: Italian → English\n${alt_engine}\nClick to dictate · right click to transcribe"
+  idle_class="translate"
 else
-  printf '%s\n' '{"text":" IT/EN","tooltip":"Voxtype: automatic transcription\nParakeet INT8 · CPU\nClick to translate","class":"transcribe","alt":"transcribe"}'
+  idle_text=" IT/EN"
+  idle_tip="Voxtype: automatic transcription\n${engine}\nClick to dictate · right click to translate"
+  idle_class="transcribe"
 fi
+
+case "$state" in
+  recording)
+    printf '%s\n' "{\"text\":\"⏺ REC\",\"tooltip\":\"Voxtype: recording\\n${idle_tip#*\\n}\",\"class\":\"recording\",\"alt\":\"recording\"}"
+    ;;
+  transcribing|processing)
+    printf '%s\n' "{\"text\":\"···\",\"tooltip\":\"Voxtype: transcribing and cleaning up\",\"class\":\"transcribing\",\"alt\":\"transcribing\"}"
+    ;;
+  *)
+    printf '%s\n' "{\"text\":\"${idle_text}\",\"tooltip\":\"${idle_tip}\",\"class\":\"${idle_class}\",\"alt\":\"${idle_class}\"}"
+    ;;
+esac

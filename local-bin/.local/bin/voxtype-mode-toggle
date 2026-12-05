@@ -4,17 +4,26 @@ set -euo pipefail
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/voxtype"
 mode_file="$state_dir/mode"
 mkdir -p "$state_dir"
+arch=$(uname -m)
 
 current=$(cat "$mode_file" 2>/dev/null || printf 'transcribe')
 if [[ "$current" == "translate" ]]; then
   next=transcribe
   summary="Automatic transcription"
-  detail="Italian / English · Parakeet INT8 · CPU"
+  if [[ "$arch" == "aarch64" ]]; then
+    detail="Italian / English · Parakeet INT8 · Apple Silicon"
+  else
+    detail="Italian / English · Parakeet INT8 · CPU"
+  fi
   icon="🗣️"
 else
   next=translate
   summary="Translate to English"
-  detail="Italian → English · Whisper medium · GTX 1060"
+  if [[ "$arch" == "aarch64" ]]; then
+    detail="Italian → English · Whisper small · Apple Silicon"
+  else
+    detail="Italian → English · Whisper medium · GTX 1060"
+  fi
   icon="🌐"
 fi
 
