@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+#=============================================================================
+# t3-pair-tailnet
+#
+# `t3 pair`, but with this machine's tailnet host in the URL and the QR.
+#
+# t3 builds the pairing link from the address it is listening on, so on a
+# machine reachable over Tailscale the QR still points at the LAN address
+# (http://192.168.x.x:3773/...), which a phone that is not at home cannot use.
+# The token itself is independent of the address, so this mints the code with
+# `t3 pair` and rebuilds the URL against the MagicDNS name instead.
+#
+# No --tailscale: that publishes over Tailscale Serve HTTPS, which needs HTTPS
+# certificates enabled on the tailnet. This needs nothing beyond MagicDNS.
+#
+# Usage:
+#   t3-pair-tailnet                     # default scopes, 24h, label "phone"
+#   t3-pair-tailnet --ttl 1h --label x
+#   t3-pair-tailnet --full              # every scope the CLI offers
+#=============================================================================
+set -uo pipefail
+
+LABEL="phone"
+TTL="24h"
+FULL=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --label) LABEL="$2"; shift 2 ;;
+    --ttl)   TTL="$2"; shift 2 ;;
+    --full)  FULL=1; shift ;;
+    --help|-h) awk 'NR>=3 && /^#=====/{exit} NR>=3' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+command -v t3 >/dev/null 2>&1 || { echo "t3 not on PATH" >&2; exit 1; }
+command -v tailscale >/dev/null 2>&1 || { echo "tailscale not on PATH" >&2; exit 1; }
+
+read -r HOST PORT <<<"$(
+  tailscale status --json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+name = (d.get("Self", {}).get("DNSName") or "").rstrip(".")
+port = 3773
+try:
+    runtime = json.load(open(__import__("os").path.expanduser("~/.t3/userdata/server-runtime.json")))
+    port = runtime.get("port") or port
+except Exception:
+    pass
+print(f"{name} {port}")
+'
+)" || true
+[[ -n "${HOST:-}" ]] || { echo "could not read this machine's MagicDNS name" >&2; exit 1; }
+
+SCOPES=()
+if [[ "$FULL" == "1" ]]; then
+  for s in orchestration:read orchestration:operate settings:write providers:manage \
+           environment:maintain preview:operate diagnostics:read terminal:read terminal:operate \
+           source-control:write filesystem:read filesystem:write relay:read access:read \
+           access:write relay:write relay:configure; do
+    SCOPES+=(--scope "$s")
+  done
+fi
+
+OUT="$(t3 pair --ttl "$TTL" --label "$LABEL" "${SCOPES[@]}" 2>&1)" || { printf '%s\n' "$OUT" >&2; exit 1; }
+TOKEN="$(printf '%s' "$OUT" | sed -n 's/^Token: //p')"
+[[ -n "$TOKEN" ]] || { printf '%s\n' "$OUT" >&2; exit 1; }
+
+URL="http://$HOST:$PORT/pair#token=$TOKEN"
+LINK="t3code://pair?pairingUrl=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$URL")"
+
+printf 'host    : %s\n' "$HOST"
+printf 'token   : %s\n' "$TOKEN"
+printf 'url     : %s\n' "$URL"
+printf 'app link: %s\n' "$LINK"
+if command -v qrencode >/dev/null 2>&1; then
+  qrencode -t ANSIUTF8 "$URL"
+else
+  printf '(qrencode not installed: the URL above is enough)\n'
+fi
