@@ -114,3 +114,46 @@ cannot express, and because the gap has a name and a cause worth not rediscoveri
   when the host is remote/headless where the compositor's delay costs nothing. A remapper owns the
   keyboard: a bug in it takes the keyboard away, which on a single-machine setup is worse than a
   slow repeat.
+
+
+---
+
+## Hex dictation — the dictation backend this fleet settled on
+
+Omarchy ships three dictation backends (voxtype, Hex, superwhisper) and selects one per machine
+with `omarchy default dictation <backend>`. This fleet moved to **Hex** because it is markedly
+faster than voxtype's whisper build and it keeps Italian and English apart in the same sentence
+instead of translating.
+
+- **What it gives you:** hold a key, speak, release, and the transcript is typed into the focused
+  field. 25 European languages via `parakeet_v3`, automatic language detection, punctuation.
+- **Requires:** `hex-bin` (Omarchy repo), ~1 GB of disk for the model, a running graphical session.
+  It runs as the systemd user unit `hex.service`, so it needs the session's display environment.
+- **Install:** `omarchy-install-dictation-hex` (package, model, service, backend in one step) —
+  **run it from the desktop**, not over SSH.
+  - Over SSH it fails at `hex start` with `Hex exited right away (exit status: 1)` and no log line:
+    the service is a GUI app and the SSH shell has no `WAYLAND_DISPLAY`. Export it first
+    (`XDG_RUNTIME_DIR=/run/user/$(id -u)`, `WAYLAND_DISPLAY=$(basename …/wayland-[0-9]*)`) or run
+    the installer locally.
+  - The installer picks **Parakeet Unified English**, which is English-only. For Italian:
+    `hex model install parakeet_v3 && hex model use parakeet_v3` (739 MB). `hex settings get
+    transcription.language` is read-only and follows the model, so the model *is* the language
+    choice; the label it prints (`(en)`) is not reliable evidence.
+- **Bindings:** bind the **router**, never a backend: `omarchy-dictation toggle` for the toggle and
+  `omarchy-dictation start` / `stop` for push-to-talk. Backend-specific commands rot — with the
+  voxtype backend `omarchy-dictation toggle` used to do nothing from idle, which is why a
+  `voxtype-dictation-toggle` wrapper existed and then had to be removed once voxtype was dropped.
+  Which physical key carries them is a machine decision and lives in `hypr/hyprland_local.lua`:
+  on an Apple keyboard Right Option holds, Option+Space toggles; on a PC keyboard with
+  `altwin:swap_alt_win` the same two gestures are physical Right Alt and physical Win+Space.
+- **Verify:** `hex status` shows `Listener running` and the model; hold the push-to-talk key and
+  speak. `systemctl --user is-enabled hex.service` should say `enabled`.
+- **Update / Remove:** updates arrive with the package; `omarchy-remove-dictation-hex` uninstalls it
+  and stops the unit. Switching backend back is one command: `omarchy default dictation voxtype`.
+- **Install when:** the machine has a microphone and a dictation habit — true of every machine in
+  this fleet, which is why the decision keeps landing on "yes".
+- **Do not install when:** the host is headless (no session to draw in), or disk is tight: two
+  models cost ~1.5 GB, and a second backend would add another.
+- **Decisions:** recorded per machine in `~/Work/AGENTS.md`; the shared configuration must not hard
+  code a backend, only the router.
+\n
