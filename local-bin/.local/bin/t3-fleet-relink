@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+#=============================================================================
+# t3-fleet-relink
+#
+# Keep this machine's outbound T3 environment links alive.
+#
+# A link's expiry is 30 days, but the server renews it on use: every call a
+# linked peer makes extends the session (`renewPeerLinkSession`), so a link that
+# agents actually use never lapses. What lapses is an *idle* link, which is what
+# this script exists for: with --if-expiring it renews only the links that have
+# stopped being used, and leaves the healthy ones alone.
+#
+# Renewing needs a fresh pairing code from the other machine, so this mints one
+# there over SSH (the fleet is reachable by its MagicDNS name). It never creates
+# a link that does not already exist: revoking a link stays revoked.
+#
+# Usage:
+#   t3-fleet-relink                      # report every link and its remaining days
+#   t3-fleet-relink --if-expiring 7      # renew only links with <7 days left
+#   t3-fleet-relink --if-expiring 7 --dry-run
+#   t3-fleet-relink --link malos-home --if-expiring 7   # just one
+#=============================================================================
+set -uo pipefail
+
+DRY_RUN=0
+IF_EXPIRING=""
+ONLY=""
+FORCE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)      DRY_RUN=1; shift ;;
+    --if-expiring)  IF_EXPIRING="$2"; shift 2 ;;
+    --link)         ONLY="$2"; shift 2 ;;
+    --force)        FORCE=1; shift ;;
+    --help|-h)      awk 'NR>=3 && /^#=====/{exit} NR>=3' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+command -v t3 >/dev/null 2>&1 || { echo "t3 not on PATH" >&2; exit 1; }
+
+links_json="$(t3 environment list --json 2>/dev/null)" || { echo "cannot read the environment list" >&2; exit 1; }
+
+rows="$(printf '%s' "$links_json" | python3 -c '
+import json, sys
+from datetime import datetime, timezone
+links = json.load(sys.stdin)
+now = datetime.now(timezone.utc)
+for e in links:
+    exp = e.get("expiresAt") or ""
+    try:
+        days = (datetime.fromisoformat(exp.replace("Z", "+00:00")) - now).days
+    except Exception:
+        days = -1
+    print("\t".join([e.get("label", "?"), e.get("urls", [""])[0], e.get("access", ""), str(days), e.get("status", "")]))
+')" || exit 1
+
+[[ -n "$rows" ]] || { echo "no linked environments on this machine"; exit 0; }
+
+renewed=0; skipped=0; failed=0
+
+while IFS=$'\t' read -r label url access days status; do
+  [[ -n "$label" ]] || continue
+  [[ -n "$ONLY" && "$label" != "$ONLY" ]] && continue
+
+  if [[ -z "$IF_EXPIRING" && "$FORCE" != "1" ]]; then
+    printf '  %-22s %4s giorni  %s\n' "$label" "$days" "$status"
+    continue
+  fi
+  if [[ -n "$IF_EXPIRING" ]] && (( days > IF_EXPIRING )); then
+    printf '  %-22s %4s giorni  %s\n' "$label" "$days" "ok ($status), left alone"
+    skipped=$((skipped + 1)); continue
+  fi
+
+  host="${url#*://}"; host="${host%%:*}"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '  %-22s %4s giorni  [dry-run] would renew via %s\n' "$label" "$days" "$host"
+    continue
+  fi
+
+  code="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" 't3 pair --ttl 10m --label renew' 2>/dev/null | sed -n 's/^Token: //p')"
+  if [[ -z "$code" ]]; then
+    printf '  %-22s %4s giorni  FAILED: no pairing code from %s\n' "$label" "$days" "$host"
+    failed=$((failed + 1)); continue
+  fi
+  if out="$(t3 environment link "$url" --pairing-code "$code" --access "$access" 2>&1)"; then
+    printf '  %-22s %4s giorni  renewed: %s\n' "$label" "$days" "$(printf '%s' "$out" | tail -1 | cut -c1-60)"
+    renewed=$((renewed + 1))
+  else
+    printf '  %-22s %4s giorni  FAILED: %s\n' "$label" "$days" "$(printf '%s' "$out" | tail -1)"
+    failed=$((failed + 1))
+  fi
+done <<<"$rows"
+
+[[ -n "$IF_EXPIRING" ]] && printf '  %s renewed · %s left alone · %s failed\n' "$renewed" "$skipped" "$failed"
+[[ "$failed" -gt 0 ]] && exit 1
+exit 0
