@@ -2,9 +2,9 @@
 #
 # Hand-written on purpose: pi ships no `completion` command — `pi completion bash`
 # is taken as a prompt and starts a session. The specs mirror `pi --help` and
-# `pi install|remove|list|config|auth|mcp|update --help` at pi 1.4.0. Run
-# `./update.sh` next to this file after a pi upgrade: it names options the binary
-# grew that this file does not know yet.
+# `pi install|remove|list|config|auth|mcp|update --help`, as a superset across
+# the pi versions the machines run (1.5 to 1.8): `./update.sh` reports options
+# this file still misses.
 #
 # bash-completion loads this file lazily from its user directory
 # (~/.local/share/bash-completion/completions) on the first Tab for `pi`, so
@@ -64,10 +64,11 @@ _pi() {
     local flag_opts="--print -p --continue -c --resume -r --no-session --no-tools -nt \
 --no-builtin-tools -nbt --no-extensions -ne --no-mcp --no-skills -ns \
 --no-prompt-templates -np --no-themes --no-context-files -nc --list-models --verbose \
---offline --help -h --version -v --approve -a --no-approve -na"
-    local value_opts="--provider --model --api-key --system-prompt --append-system-prompt \
---mode --session --session-id --fork --session-dir --name --models --tools --exclude-tools \
---thinking --extension --skill --prompt-template --theme --use-theme --export --tui-mode"
+--plain-icons --offline --help -h --version -v --approve -a --no-approve -na"
+    local value_opts="--provider --model --api-key --agent-dir --system-prompt \
+--append-system-prompt --mode --session --session-id --fork --session-dir --name --models \
+--tools --exclude-tools --thinking --extension --skill --prompt-template --theme \
+--use-theme --export --tui-mode"
 
     # Values, keyed on the option just typed.
     case $prev in
@@ -96,10 +97,18 @@ _pi() {
         --tools|--exclude-tools)
             COMPREPLY=($(compgen -W "read bash powershell edit write grep find ls" -- "$cur"))
             return ;;
-        --api-key|--session-id|--name|--use-theme|--system-prompt)
+        --oauth-client-registration)
+            COMPREPLY=($(compgen -W "auto cimd dcr" -- "$cur"))
             return ;;
-        --session-dir)
+        --exposure)
+            COMPREPLY=($(compgen -W "codemode deferred direct hidden" -- "$cur"))
+            return ;;
+        --agent-dir|--cwd|--session-dir)
             _filedir -d
+            return ;;
+        --api-key|--session-id|--name|--use-theme|--system-prompt|--url|--env|--header \
+        |--bearer-token-env-var|--oauth-client-id|--oauth-client-secret|--description \
+        |--oauth-callback-port|--oauth-client-name|--timeout|--min-expiry)
             return ;;
         --session|--fork|--export|--extension|--skill|--prompt-template|--theme|--append-system-prompt)
             _filedir
@@ -146,13 +155,15 @@ _pi() {
             COMPREPLY=($(compgen -W "--approve -a --no-approve -na" -- "$cur")) ;;
         auth)
             if [[ $cur == -* ]]; then
-                COMPREPLY=($(compgen -W "--provider --model --min-expiry --json --credentials --no-refresh" -- "$cur"))
+                COMPREPLY=($(compgen -W "--provider --model --api-key --no-browser --min-expiry --json --credentials --no-refresh" -- "$cur"))
+            elif [[ $prev == login || $prev == logout ]]; then
+                COMPREPLY=($(compgen -W "$(_pi_providers)" -- "$cur"))
             else
-                COMPREPLY=($(compgen -W "print-api-key print-bearer-token check" -- "$cur"))
+                COMPREPLY=($(compgen -W "login logout print-api-key print-bearer-token check" -- "$cur"))
             fi ;;
         mcp)
             if [[ $cur == -* ]]; then
-                COMPREPLY=($(compgen -W "-l --local --url --timeout" -- "$cur"))
+                COMPREPLY=($(compgen -W "-l --local --url --env --cwd --header --bearer-token-env-var --oauth-client-id --oauth-client-secret --oauth-callback-port --oauth-client-name --oauth-client-registration --exposure --description --json --timeout" -- "$cur"))
             else
                 COMPREPLY=($(compgen -W "add remove list login logout $(_pi_mcp_servers)" -- "$cur"))
             fi ;;

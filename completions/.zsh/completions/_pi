@@ -5,8 +5,9 @@
 # Hand-written on purpose: pi ships no `completion` command. `pi completion zsh`
 # is taken as a prompt and starts a session, so there is nothing to generate.
 # The specs below mirror `pi --help` and `pi install|remove|list|config|auth|
-# mcp|update --help` at pi 1.4.0. Run `./update.sh` in this package after a pi
-# upgrade: it lists options the binary grew that this file does not know yet.
+# mcp|update --help`, as a superset across the pi versions the machines run
+# (1.5 to 1.8): a flag added in a later release is completed here even before
+# every machine has it, and `./update.sh` reports options this file still misses.
 # Flags registered by extensions (--plan, ...) only exist at runtime, so they
 # cannot be completed here.
 
@@ -95,9 +96,12 @@ _pi_config() {
 
 _pi_auth() {
   _arguments \
-    '1:subcommand:(print-api-key print-bearer-token check)' \
+    '1:subcommand:(login logout print-api-key print-bearer-token check)' \
+    '2:provider:_pi_providers' \
     '--provider[provider to use]:provider:_pi_providers' \
     '--model[model to use]:model:_pi_models' \
+    '--api-key[API key to save with login]:key:' \
+    '--no-browser[do not open a browser for login]' \
     '--min-expiry[minimum remaining credential lifetime]:duration:' \
     '--json[json output]' \
     '--credentials[include the credential in the output]' \
@@ -109,8 +113,20 @@ _pi_mcp() {
     '1:subcommand:(add remove list login logout)' \
     '2:server:_pi_mcp_servers' \
     '(-l --local)'{-l,--local}'[use .pi/mcp.json in this project]' \
-    '--url[server URL for add]:url:' \
-    '--timeout[login timeout in seconds]:seconds:' \
+    '--url[streamable HTTP server URL instead of a command]:url:' \
+    '*--env[environment variable for a stdio server]:KEY=VALUE:' \
+    '--cwd[working directory for a stdio server]:directory:_directories' \
+    '*--header[HTTP header]:KEY=VALUE:' \
+    '--bearer-token-env-var[send Authorization: Bearer $NAME]:name:' \
+    '--oauth-client-id[pre-registered OAuth client id]:id:' \
+    '--oauth-client-secret[OAuth client secret]:secret:' \
+    '--oauth-callback-port[fixed OAuth callback port]:port:' \
+    '--oauth-client-name[client name sent when registering]:name:' \
+    '--oauth-client-registration[OAuth client registration mode]:mode:(auto cimd dcr)' \
+    '--exposure[what the server exposes]:mode:(codemode deferred direct hidden)' \
+    '--description[what the server offers, shown in the system prompt]:text:' \
+    '--json[print the list as JSON]' \
+    '--timeout[time limit for the whole sign-in in seconds]:seconds:' \
     '::server command after --:_normal'
 }
 
@@ -151,6 +167,8 @@ _pi() {
     '--provider[provider to search for --model]:provider:_pi_providers' \
     '--model[model pattern or ID; provider/id and an optional :<thinking>]:model:_pi_models' \
     '--api-key[API key (defaults to the environment)]:key:' \
+    '--agent-dir[config directory for settings, auth, and resources]:directory:_directories' \
+    '--plain-icons[use ASCII-safe icons instead of emoji]' \
     '--system-prompt[system prompt]:text:' \
     '*--append-system-prompt[append text or a file to the system prompt]:text or file:_files' \
     '--mode[output mode]:mode:(text json rpc)' \

@@ -80,7 +80,15 @@ else
   info "installed: pi $(pi --version 2>/dev/null | head -1)"
 
   help_options() {
-    pi --help 2>/dev/null |
+    { pi --help
+      pi install --help
+      pi remove --help
+      pi list --help
+      pi config --help
+      pi auth --help
+      pi mcp --help
+      pi update --help
+    } 2>/dev/null |
       grep -E '^  -' |
       grep -oE -e '--[a-z][a-z0-9-]*' |
       grep -vx -e '--' |
@@ -95,7 +103,7 @@ else
   missing_bash="$(comm -23 <(help_options) <(written_options "$BASH_DIR/pi"))"
 
   if [[ -z $missing_zsh && -z $missing_bash ]]; then
-    ok "every --option in 'pi --help' is covered by both files"
+    ok "every --option in the pi help is covered by both files"
   else
     [[ -n $missing_zsh ]] && warn "_pi does not complete: $(tr '\n' ' ' <<<"$missing_zsh")"
     [[ -n $missing_bash ]] && warn "bash pi does not complete: $(tr '\n' ' ' <<<"$missing_bash")"
@@ -103,7 +111,11 @@ else
   fi
 
   # Syntax only: sourcing a completion needs a live zsh completion system.
-  zsh -n "$ZSH_DIR/_pi" 2>/dev/null && ok "_pi parses" || { warn "_pi has a syntax error"; fail=1; }
+  if command -v zsh >/dev/null 2>&1; then
+    zsh -n "$ZSH_DIR/_pi" 2>/dev/null && ok "_pi parses" || { warn "_pi has a syntax error"; fail=1; }
+  else
+    info "zsh is not installed here: _pi syntax unchecked"
+  fi
   bash -n "$BASH_DIR/pi" 2>/dev/null && ok "bash pi parses" || { warn "bash pi has a syntax error"; fail=1; }
 fi
 
