@@ -14,7 +14,9 @@ Safety rules:
     pre-restore tick never clobbers the snapshot it is about to read).
   * Shutdown does not write snapshots: app scopes may have already stopped.
     If Chrome is still running, send SIGTERM instead of closing windows one by one.
-  * If Chrome exited uncleanly (crash/power loss), restore passes --restore-last-session.
+  * Chrome is pinned to Profile 8 (Mauro@Marconi); that profile has
+    restore_on_startup=1, so Chrome restores its own session without
+    --restore-last-session.
 
 Opt-out:
   systemctl --user disable --now hypr-workspace-sessions.service hypr-workspace-sessions-snapshot.timer
@@ -651,16 +653,18 @@ def shutdown():
 
 
 def chrome_profile():
-    """Always the Default profile: the picker at boot was the complaint."""
-    return "Default"
+    """The work profile: Marconi Rovereto (Mauro@Marconi)."""
+    return "Profile 8"
 
 
 def launch_entry(entry):
     ws = entry["workspace"]
     if entry.get("kind") == "chrome":
-        args = [f"--profile-directory={chrome_profile()}"]
-        if chrome_needs_crash_restore():
-            args.append("--restore-last-session")
+        # Profile 8 has restore_on_startup=1, so Chrome restores its own
+        # session. Do not pass --restore-last-session: a stale Crashed flag in
+        # any profile used to add it to a Default (Gmail) launch and Chrome
+        # exited right after starting at boot.
+        args = [shlex.quote(f"--profile-directory={chrome_profile()}")]
         return dispatch_exec("omarchy-launch-browser " + " ".join(args), ws)
     cmd = entry["cmd"]
     # Run via uwsm-app when launching standalone binaries so they live in app.slice.
