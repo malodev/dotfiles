@@ -99,6 +99,9 @@ Description=Align the T3 CLI and service with the desktop app's build
 Type=oneshot
 Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin
 ExecStart=%h/.local/bin/t3-fleet-align --quiet
+# After aligning, say whether the fleet still diverges: the journal is then the
+# place where drift shows up, instead of an empty window in the app.
+ExecStartPost=-%h/.local/bin/t3-fleet-check --quiet
 UNIT
   cat > "$dir/t3-fleet-align.timer" <<'UNIT'
 [Unit]
