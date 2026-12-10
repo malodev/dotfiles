@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+#=============================================================================
+# t3-fleet-align
+#
+# Keep this machine's t3 CLI and background service on the same build as the
+# desktop app, which updates itself on its own schedule.
+#
+# Every machine runs two release streams: the app (an AppImage that updates
+# itself) and the CLI + service (installed by `t3 update`). Nothing keeps them
+# together, and the mismatch is not cosmetic:
+#
+#   CLI newer than the service  -> "ServerOwnsDatabaseError: another T3 Code
+#                                  process owns this home and this CLI would
+#                                  change its database schema"
+#   app newer than the service  -> "EnvironmentAuthInvalidError: the
+#                                  environment rejected this client's
+#                                  credentials (invalid_credential)", and the
+#                                  app shows nothing because every environment
+#                                  it knows answers 401
+#
+# So this reads the build the app is actually running, and moves CLI + service
+# to exactly that build — not to "the newest", which would start the same drift
+# again in the other direction.
+#
+# It refuses to act while a thread has a run in flight: `t3 update --yes`
+# restarts the service, which interrupts agent turns and terminals.
+#
+# On the codebase: `t3 update <version> --yes` (add --allow-downgrade when the
+# app is older than the service); the version comes from the app's own log,
+# because with "Local environment" off the app never writes
+# desktop-last-started-version any more.
+#
+# Usage:
+#   t3-fleet-align                  # align if the app and the service differ
+#   t3-fleet-align --status         # show the three versions, change nothing
+#   t3-fleet-align --dry-run        # say what it would run
+#   t3-fleet-align --force          # align even if a run is in flight
+#   t3-fleet-align --install        # install the daily timer for this user
+#   t3-fleet-align --quiet          # only on divergence and failure
+#
+# Exit: 0 aligned or nothing to do, 1 alignment failed, 2 cannot read versions.
+#=============================================================================
+set -uo pipefail
+
+DRY=0
+QUIET=0
+FORCE=0
+STATUS=0
+INSTALL=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --quiet)   QUIET=1; shift ;;
+    --force)   FORCE=1; shift ;;
+    --status)  STATUS=1; shift ;;
+    --install) INSTALL=1; shift ;;
+    --help|-h) awk 'NR>=3 && /^#=====/{exit} NR>=3' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+APP_LOG="$HOME/.t3-desktop/userdata/logs/desktop.trace.ndjson"
+say() { (( QUIET )) || printf '%s\n' "$*"; }
+
+app_version() {
+  local v=""
+  if [[ -r "$APP_LOG" ]]; then
+    v="$(grep -ao '"version":"0\.1\.[0-9][^"]*"' "$APP_LOG" 2>/dev/null | tail -1 | sed 's/.*:"//; s/"$//')"
+  fi
+  [[ -z "$v" ]] && v="$(cat "$HOME/.t3-desktop/userdata/desktop-last-started-version" 2>/dev/null)"
+  printf '%s' "$v"
+}
+
+service_version() {
+  local pid exe
+  pid="$(systemctl --user show -p MainPID --value t3code.service 2>/dev/null)"
+  [[ -z "$pid" || "$pid" == "0" ]] && return 1
+  exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null)" || return 1
+  printf '%s' "${exe##*/versions/}" | sed 's#/t3$##'
+}
+
+cli_version() { t3 --version 2>/dev/null | sed 's/^t3 v//' | head -1; }
+
+# true when $1 is older than $2 (version sort, not lexicographic)
+version_lt() {
+  [[ "$1" != "$2" ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$1" ]]
+}
+
+install_timer() {
+  local dir="$HOME/.config/systemd/user"
+  mkdir -p "$dir"
+  cat > "$dir/t3-fleet-align.service" <<'UNIT'
+[Unit]
+Description=Align the T3 CLI and service with the desktop app's build
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/bin/t3-fleet-align --quiet
+UNIT
+  cat > "$dir/t3-fleet-align.timer" <<'UNIT'
+[Unit]
+Description=Daily alignment of the T3 CLI and service with the app
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable --now t3-fleet-align.timer
+  say "installed: $dir/t3-fleet-align.{service,timer} (timer enabled)"
+}
+
+(( INSTALL )) && { install_timer; exit 0; }
+
+APP="$(app_version)"
+SVC="$(service_version)" || SVC=""
+CLI="$(cli_version)"
+
+(( STATUS )) && {
+  printf 'app     : %s\nservice : %s\ncli     : %s\n' "${APP:-?}" "${SVC:-?}" "${CLI:-?}"
+  exit 0
+}
+
+if [[ -z "$APP" ]]; then
+  say "app build unknown (it has never started, or its log is gone): nothing to align to"
+  exit 2
+fi
+if [[ -z "$SVC" ]]; then
+  say "no background service running: nothing to align"
+  exit 0
+fi
+
+if [[ "$APP" == "$SVC" && "$APP" == "$CLI" ]]; then
+  say "aligned on $APP"
+  exit 0
+fi
+
+# `t3 update --yes` restarts the service: do not do that under a running turn.
+if (( ! FORCE )); then
+  db="${T3CODE_HOME:-$HOME/.t3}/userdata/statev2.sqlite"
+  if [[ -r "$db" ]] && command -v sqlite3 >/dev/null 2>&1; then
+    busy="$(sqlite3 "file:$db?mode=ro" "select count(*) from orchestration_v2_projection_runs where status in ('running','pending');" 2>/dev/null)"
+    if [[ "${busy:-0}" != "0" ]]; then
+      say "skipped: $busy run(s) in flight — will align when idle (or use --force)"
+      exit 0
+    fi
+  fi
+fi
+
+# An app older than the service is not something to fix by downgrading the
+# service: the app just has to be restarted so it lands on its own new build.
+if [[ -n "$SVC" ]] && version_lt "$APP" "$SVC"; then
+  say "app $APP is older than service $SVC — restart/update the app instead of downgrading the service"
+  exit 0
+fi
+
+args=("$APP" --yes)
+if [[ -n "$CLI" ]] && version_lt "$APP" "$CLI"; then
+  args+=(--allow-downgrade)
+fi
+
+if (( DRY )); then
+  say "would run: t3 update ${args[*]}   (service $SVC -> app $APP)"
+  exit 0
+fi
+
+say "aligning: service $SVC -> $APP (cli $CLI)"
+if ! t3 update "${args[@]}" >/dev/null 2>&1; then
+  say "alignment FAILED: t3 update ${args[*]}"
+  exit 1
+fi
+
+SVC_AFTER="$(service_version)" || SVC_AFTER=""
+CLI_AFTER="$(cli_version)"
+if [[ "$SVC_AFTER" == "$APP" && "$CLI_AFTER" == "$APP" ]]; then
+  say "aligned on $APP"
+  exit 0
+fi
+say "aligned only partially: service ${SVC_AFTER:-?} cli ${CLI_AFTER:-?} app $APP"
+exit 1
