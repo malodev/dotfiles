@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+#=============================================================================
+# t3-fleet-check
+#
+# Verify that every machine in the fleet runs the same T3 Code, the same way.
+#
+# The fleet has two release streams per machine — the desktop app (an AppImage
+# that updates itself) and the CLI + background service (installed by
+# `t3 update`) — plus one data home each. When they drift, the symptoms are
+# obscure: a CLI newer than the service refuses to touch the database
+# ("ServerOwnsDatabaseError"), an app newer than the service has its
+# environment credentials rejected ("credential invalid"), and an app that
+# still runs its own server shows a machine twice in the map.
+#
+# This checks, read-only:
+#   - CLI == service == app version, per machine and across machines
+#   - the release channel the app follows
+#   - the service home (one per machine, ~/.t3) and other homes lying around
+#   - "Local environment" off, so the app is a client and not a server
+#   - every environment link reachable
+#   - Tailscale Serve publishing the server over HTTPS
+#
+# Usage:
+#   t3-fleet-check                     # human table + divergences
+#   t3-fleet-check --json              # machine-readable
+#   t3-fleet-check --hosts "a b c"     # override the fleet (~/.config/t3-fleet/hosts)
+#   t3-fleet-check --quiet             # only divergences, exit code says it
+#
+# Exit: 0 aligned, 1 divergences, 2 could not probe a machine.
+#=============================================================================
+set -uo pipefail
+
+# The fleet is machine-specific, so it is not in the repository: it comes from
+# $T3_FLEET_HOSTS, or from ~/.config/t3-fleet/hosts (one host per line), and
+# otherwise this machine alone. `local` always means the machine running this.
+HOSTS_FILE="${T3_FLEET_HOSTS_FILE:-$HOME/.config/t3-fleet/hosts}"
+if [[ -n "${T3_FLEET_HOSTS:-}" ]]; then
+  HOSTS="$T3_FLEET_HOSTS"
+elif [[ -r "$HOSTS_FILE" ]]; then
+  HOSTS="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$HOSTS_FILE" | tr '\n' ' ')"
+else
+  HOSTS="local"
+fi
+JSON=0
+QUIET=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --hosts)  HOSTS="$2"; shift 2 ;;
+    --json)   JSON=1; shift ;;
+    --quiet)  QUIET=1; shift ;;
+    --help|-h) awk 'NR>=3 && /^#=====/{exit} NR>=3' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+
+command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 2; }
+
+# The probe runs on the target machine: POSIX sh, no writes.
+read -r -d '' PROBE <<'PROBE'
+h=$(hostname 2>/dev/null || echo "?")
+tn=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // ""' 2>/dev/null | sed 's/\.$//' | cut -d. -f1)
+cli=$(t3 --version 2>/dev/null | sed 's/^t3 v//' | head -1)
+svcpid=$(systemctl --user show -p MainPID --value t3code.service 2>/dev/null)
+svcver=$(readlink -f "/proc/$svcpid/exe" 2>/dev/null | sed 's#.*/versions/##; s#/t3$##')
+active=$(systemctl --user is-active t3code.service 2>/dev/null)
+home=$(tr '\0' '\n' < "/proc/$svcpid/environ" 2>/dev/null | sed -n 's/^T3CODE_HOME=//p' | head -1)
+app=$(grep -ao '"version":"0\.1\.[0-9][^"]*"' "$HOME/.t3-desktop/userdata/logs/desktop.trace.ndjson" 2>/dev/null | tail -1 | sed 's/.*:"//; s/"$//')
+[ -z "$app" ] && app=$(cat "$HOME/.t3-desktop/userdata/desktop-last-started-version" 2>/dev/null)
+settings="$HOME/.t3-desktop/userdata/desktop-settings.json"
+localenv=$(jq -r 'if has("localEnvironmentEnabled") then (.localEnvironmentEnabled|tostring) else "unset" end' "$settings" 2>/dev/null || echo "unset")
+channel=$(jq -r '.updateChannel // "default"' "$settings" 2>/dev/null || echo "unknown")
+userchan=$(jq -r '.updateChannelConfiguredByUser // false | tostring' "$settings" 2>/dev/null || echo "unknown")
+homes=""
+for d in .t3 .t3-nightly .t3-desktop; do
+  [ -d "$HOME/$d/userdata" ] && homes="$homes $d"
+done
+links=$(t3 environment list --json 2>/dev/null | jq -r '[.[] | .status] | "\(length) \(map(select(.=="reachable"))|length)"' 2>/dev/null || echo "? ?")
+serve=$(tailscale serve status 2>/dev/null | grep -c 'https://')
+appdesktop=$(grep -h '^Name=' "$HOME/.local/share/applications/com.t3tools.T3Code.desktop" 2>/dev/null | head -1 | sed 's/^Name=//')
+printf 'hostname=%s\ntailnet=%s\ncli=%s\nsvc=%s\nactive=%s\nhome=%s\napp=%s\nlocalenv=%s\nchannel=%s\nuserchan=%s\nhomes=%s\nlinks=%s\nserve=%s\nappname=%s\n' \
+  "$h" "$tn" "$cli" "$svcver" "$active" "$home" "$app" "$localenv" "$channel" "$userchan" "${homes# }" "$links" "$serve" "$appdesktop"
+PROBE
+
+self_id="$(hostname 2>/dev/null)"
+self_tn="$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // ""' 2>/dev/null | sed 's/\.$//' | cut -d. -f1)"
+
+probe_host() {
+  local host="$1" out rc
+  if [[ "$host" == "$self_id" || "$host" == "$self_tn" || "$host" == "local" ]]; then
+    out="$(sh -c "$PROBE" 2>/dev/null)"; rc=$?
+  else
+    out="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "sh -s" <<<"$PROBE" 2>/dev/null)"; rc=$?
+  fi
+  printf '%s\n%s\n' "$rc" "$out"
+}
+
+declare -a NAMES=() ROWS=()
+failed=0
+for host in $HOSTS; do
+  raw="$(probe_host "$host")"
+  rc="$(sed -n '1p' <<<"$raw")"
+  body="$(sed -n '2,$p' <<<"$raw")"
+  if [[ "$rc" != "0" || -z "$body" ]]; then
+    failed=1
+    NAMES+=("$host")
+    ROWS+=("hostname=$host
+unreachable=yes")
+    continue
+  fi
+  name="$(sed -n 's/^hostname=//p' <<<"$body")"
+  NAMES+=("${name:-$host}")
+  ROWS+=("$body")
+done
+
+# ------------------------------------------------------------------ evaluate
+declare -a ISSUES=()
+val() { sed -n "s/^$2=//p" <<<"${ROWS[$1]}" | head -1; }
+
+for i in "${!NAMES[@]}"; do
+  n="${NAMES[$i]}"
+  [[ "$(val "$i" unreachable)" == "yes" ]] && { ISSUES+=("$n: non raggiungibile via ssh"); continue; }
+  cli="$(val "$i" cli)"; svc="$(val "$i" svc)"; app="$(val "$i" app)"
+  [[ "$cli" != "$svc" ]] && ISSUES+=("$n: CLI $cli ≠ servizio $svc (usa 't3 update --yes' o il binario del servizio)")
+  if [[ -n "$app" && -n "$cli" && "$app" != "$cli" ]]; then
+    ISSUES+=("$n: app $app ≠ CLI/servizio $cli (aggiorna o riavvia l'app)")
+  fi
+  [[ "$(val "$i" localenv)" == "true" ]] && ISSUES+=("$n: Local environment attivo (l'app fa da server: due card per la stessa macchina)")
+  [[ "$(val "$i" active)" != "active" ]] && ISSUES+=("$n: servizio non attivo")
+  home="$(val "$i" home)"
+  [[ -n "$home" && "$home" != "$HOME/.t3" && "$home" != "/home/"*"/.t3" ]] && ISSUES+=("$n: home del servizio $home, non ~/.t3")
+  read -r total reach <<<"$(val "$i" links)"
+  if [[ "$total" =~ ^[0-9]+$ && "$total" != "$reach" ]]; then
+    ISSUES+=("$n: $reach/$total link raggiungibili")
+  fi
+  [[ "$(val "$i" serve)" == "0" ]] && ISSUES+=("$n: Tailscale Serve non pubblica il server (t3 pair --tailscale)")
+done
+
+# cross-machine agreement (ignore unreachable)
+declare -A SEEN
+for key in cli svc app channel; do
+  SEEN=()
+  for i in "${!NAMES[@]}"; do
+    [[ "$(val "$i" unreachable)" == "yes" ]] && continue
+    v="$(val "$i" "$key")"
+    [[ -n "$v" ]] && SEEN["$v"]=1
+  done
+  if (( ${#SEEN[@]} > 1 )); then
+    list="$(for v in "${!SEEN[@]}"; do printf '%s ' "$v"; done)"
+    ISSUES+=("flotta: '$key' diverso tra le macchine ($list)")
+  fi
+done
+
+# ------------------------------------------------------------------ output
+if (( JSON )); then
+  jq -n --argjson machines "$(for i in "${!NAMES[@]}"; do
+      jq -Rn --arg name "${NAMES[$i]}" --arg body "${ROWS[$i]}" \
+        '[ $body | split("\n") | .[] | select(test("=")) | capture("^(?<k>[^=]+)=(?<v>.*)$") | {(.k): .v} ] | add | . + {machine: $name}'
+    done | jq -s '.')" \
+    --argjson issues "$(printf '%s\n' "${ISSUES[@]:-}" | jq -R . | jq -s '.')" \
+    '{machines: $machines, issues: $issues}'
+  (( ${#ISSUES[@]} )) && exit 1
+  (( failed )) && exit 2
+  exit 0
+fi
+
+(( QUIET )) || {
+  printf '%-20s %-30s %-30s %-8s %-8s %-7s %-6s\n' MACHINE CLI SERVICE APP CHANNEL LOCENV LINKS
+  for i in "${!NAMES[@]}"; do
+    printf '%-20s %-30s %-30s %-8s %-8s %-7s %-6s\n' \
+      "${NAMES[$i]}" "$(val "$i" cli)" "$(val "$i" svc)" \
+      "$(val "$i" app | cut -c1-8)" "$(val "$i" channel)" "$(val "$i" localenv)" "$(val "$i" links)"
+  done
+  echo
+}
+
+if (( ${#ISSUES[@]} == 0 )) && (( failed == 0 )); then
+  echo "flotta allineata"
+  exit 0
+fi
+for issue in "${ISSUES[@]:-}"; do
+  [[ -n "$issue" ]] && echo "  ! $issue"
+done
+(( failed )) && exit 2
+exit 1
