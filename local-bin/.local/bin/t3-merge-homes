@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Merge one T3 Code data home into another, preserving everything.
+
+This exists because a machine can end up with work in two homes: the app's own
+embedded server used to keep its data in ~/.t3-desktop, and the background
+service keeps its data in ~/.t3. Turning "Local environment" off (so the app is
+only a client) does not move that work: it just stops serving it. This moves it.
+
+- projects are deduplicated by workspace_root (same folder = same project)
+- thread ids are UUIDs and are kept; a thread that already exists is left alone
+- every thread-scoped and project-scoped row is copied (messages, turn items,
+  runs, attempts, provider sessions/threads, plans, subagents, workflows, counts)
+- payload JSON that embeds the source project id / environment id is rewritten
+- project_id values that were deduplicated are rewritten on the copied rows, and
+  threads already present that point at the old project id are re-homed
+- INSERT OR IGNORE: a unique constraint never aborts the merge, it just skips
+- the trigger-maintained full-text index is populated by SQLite itself
+- FTS shadow tables are skipped; they are derived
+
+Stop the target server first (systemctl --user stop t3code.service), keep a copy
+of both databases, and check the counts afterwards.
+
+usage: t3-merge-homes SRC_HOME DST_HOME [--dry-run]
+  e.g. t3-merge-homes ~/.t3-desktop ~/.t3
+"""
+import os
+import sqlite3
+import sys
+
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+DRY = "--dry-run" in sys.argv
+if len(args) != 2:
+    sys.exit(__doc__)
+
+SRC_HOME, DST_HOME = (os.path.expanduser(a) for a in args)
+SRC_DB = os.path.join(SRC_HOME, "userdata", "statev2.sqlite")
+DST_DB = os.path.join(DST_HOME, "userdata", "statev2.sqlite")
+for path in (SRC_DB, DST_DB):
+    if not os.path.exists(path):
+        sys.exit(f"no database at {path}")
+
+
+def read_id(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+SRC_ENV = read_id(os.path.join(SRC_HOME, "userdata", "environment-id"))
+DST_ENV = read_id(os.path.join(DST_HOME, "userdata", "environment-id"))
+
+src = sqlite3.connect(f"file:{SRC_DB}?mode=ro", uri=True)
+src.row_factory = sqlite3.Row
+dst = sqlite3.connect(DST_DB)
+dst.row_factory = sqlite3.Row
+
+
+def cols(conn, table):
+    return [r[1] for r in conn.execute(f'pragma table_info("{table}")')]
+
+
+def is_virtual(conn, table):
+    row = conn.execute("select sql from sqlite_master where name=?", (table,)).fetchone()
+    return bool(row and ("VIRTUAL TABLE" in row[0].upper() or "USING FTS" in row[0].upper()))
+
+
+def tables(conn):
+    return [r[0] for r in conn.execute(
+        "select name from sqlite_master where type='table' "
+        "and name not like 'sqlite_%' and sql is not null")]
+
+
+# ------------------------------------------------------------------ projects
+src_projects = [dict(r) for r in src.execute("select * from projection_projects")]
+dst_by_root = {r["workspace_root"]: r["project_id"] for r in dst.execute(
+    "select project_id, workspace_root from projection_projects where deleted_at is null")}
+project_map, projects_new, projects_deduped = {}, [], []
+for p in src_projects:
+    existing = dst_by_root.get(p["workspace_root"])
+    if existing:
+        project_map[p["project_id"]] = existing
+        projects_deduped.append((p["title"], existing))
+    else:
+        project_map[p["project_id"]] = p["project_id"]
+        projects_new.append(p)
+
+# ------------------------------------------------------------------ threads
+src_threads = [dict(r) for r in src.execute("select * from orchestration_v2_projection_threads")]
+dst_threads = {r[0] for r in dst.execute("select thread_id from orchestration_v2_projection_threads")}
+copy_threads = [t for t in src_threads
+                if t["thread_id"] not in dst_threads and t["project_id"] in project_map]
+thread_ids = {t["thread_id"] for t in copy_threads}
+already = len(src_threads) - len(copy_threads) - sum(
+    1 for t in src_threads if t["thread_id"] not in dst_threads and t["project_id"] not in project_map)
+
+
+# ------------------------------------------------------------------ id sets
+def idset(sql, param):
+    if not param:
+        return set()
+    try:
+        return {r[0] for r in src.execute(sql, tuple(param)) if r[0]}
+    except sqlite3.OperationalError as e:
+        print(f"  (skip set: {e})", file=sys.stderr)
+        return set()
+
+
+runs, attempts, provider_threads, provider_sessions, subagents, turns = (set() for _ in range(6))
+if thread_ids:
+    ph = "(" + ",".join("?" * len(thread_ids)) + ")"
+    a = tuple(thread_ids)
+    runs |= idset(f"select run_id from orchestration_v2_projection_runs where thread_id in {ph}", a)
+    runs |= idset(f"select run_id from workflow_steps where thread_id in {ph}", a)
+    attempts |= idset(f"select attempt_id from orchestration_v2_projection_run_attempts where thread_id in {ph}", a)
+    provider_threads |= idset(f"select provider_thread_id from orchestration_v2_projection_provider_threads where thread_id in {ph}", a)
+    provider_sessions |= idset(f"select provider_session_id from orchestration_v2_projection_provider_sessions where thread_id in {ph}", a)
+    subagents |= idset(f"select subagent_id from orchestration_v2_projection_subagents where thread_id in {ph}", a)
+    turns |= idset(f"select provider_thread_id from orchestration_v2_projection_provider_turns where thread_id in {ph}", a)
+
+
+def rewrite(value):
+    if not isinstance(value, str) or not value.startswith("{"):
+        return value
+    if SRC_ENV and DST_ENV and SRC_ENV != DST_ENV and SRC_ENV in value:
+        value = value.replace(SRC_ENV, DST_ENV)
+    for old, new in project_map.items():
+        if old != new and old in value:
+            value = value.replace(old, new)
+    return value
+
+
+def rewritten(row):
+    row = dict(row)
+    for key in ("payload_json", "scripts_json"):
+        if key in row:
+            row[key] = rewrite(row[key])
+    pid = row.get("project_id")
+    if pid in project_map and project_map[pid] != pid:
+        row["project_id"] = project_map[pid]
+    return row
+
+
+# ------------------------------------------------------------------ plan
+KEEP = {"threads": ("thread_id", thread_ids), "project": ("project_id", set(project_map)),
+        "thread": ("thread_id", thread_ids), "run": ("run_id", runs),
+        "pthread": ("provider_thread_id", provider_threads),
+        "psession": ("provider_session_id", provider_sessions),
+        "attempt": ("attempt_id", attempts), "subagent": ("subagent_id", subagents),
+        "turn": ("turn_id", turns)}
+
+plan = []
+for table in tables(src):
+    if table == "projection_projects" or is_virtual(src, table):
+        continue
+    tcols = [c for c in cols(src, table) if c in cols(dst, table)]
+    if not tcols:
+        continue
+    if table == "orchestration_v2_projection_threads":
+        plan.append((table, tcols, "threads"))
+    elif "project_id" in tcols:
+        plan.append((table, tcols, "project"))
+    elif "thread_id" in tcols:
+        plan.append((table, tcols, "thread"))
+    elif "run_id" in tcols:
+        plan.append((table, tcols, "run"))
+    elif "provider_thread_id" in tcols:
+        plan.append((table, tcols, "pthread"))
+    elif "provider_session_id" in tcols:
+        plan.append((table, tcols, "psession"))
+    elif "attempt_id" in tcols:
+        plan.append((table, tcols, "attempt"))
+    elif "subagent_id" in tcols:
+        plan.append((table, tcols, "subagent"))
+    elif "turn_id" in tcols:
+        plan.append((table, tcols, "turn"))
+
+
+def insert(table, tcols, row):
+    names = ",".join(f'"{c}"' for c in tcols)
+    marks = ",".join("?" * len(tcols))
+    return dst.execute(f'insert or ignore into "{table}" ({names}) values ({marks})',
+                       [row.get(c) for c in tcols]).rowcount
+
+
+report, rehomed = [], 0
+if not DRY:
+    dst.isolation_level = None
+    dst.execute("begin")
+
+if not DRY:
+    pcols = cols(dst, "projection_projects")
+    for p in projects_new:
+        row = rewritten(p)
+        insert("projection_projects", [c for c in pcols if c in row], row)
+    for old, new in project_map.items():
+        if old == new:
+            continue
+        rows = dst.execute(
+            "select thread_id, payload_json from orchestration_v2_projection_threads where project_id=?",
+            (old,)).fetchall()
+        for tid, payload in rows:
+            dst.execute(
+                "update orchestration_v2_projection_threads set project_id=?, payload_json=? where thread_id=?",
+                (new, payload.replace(old, new) if isinstance(payload, str) else payload, tid))
+        rehomed += len(rows)
+
+for table, tcols, kind in plan:
+    key, keep = KEEP[kind]
+    if key not in tcols or not keep:
+        continue
+    rows = [rewritten(r) for r in (dict(x) for x in src.execute(f'select * from "{table}"'))
+            if r.get(key) in keep]
+    new = sum(insert(table, tcols, r) for r in rows) if not DRY else len(rows)
+    if rows:
+        report.append((table, len(rows), new))
+
+if not DRY:
+    dst.execute("commit")
+
+print(f"source      : {SRC_HOME}")
+print(f"target      : {DST_HOME}")
+print(f"environment : {SRC_ENV} -> {DST_ENV}")
+print(f"projects    : {len(src_projects)} source, {len(projects_new)} new, {len(projects_deduped)} deduplicated")
+for title, pid in projects_deduped:
+    print(f"              ~ {title} -> {pid}")
+print(f"threads     : {len(copy_threads)} copied, {already} already present, "
+      f"{len(src_threads) - len(copy_threads) - already} orphan, {rehomed} re-homed")
+print(f"id sets     : runs={len(runs)} attempts={len(attempts)} provider_threads={len(provider_threads)} "
+      f"provider_sessions={len(provider_sessions)} subagents={len(subagents)} turns={len(turns)}")
+print()
+print(f"{'table':52}{'rows':>8}{'new':>8}")
+for table, rows, new in sorted(report, key=lambda r: -r[1]):
+    print(f"{table:52}{rows:8}{new:8}")
+print()
+print("DRY RUN — nothing written" if DRY else "COMMITTED")
